@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from backend import main
-from shared.config import ROOT_DIR, Settings
+from shared.config import BackendSettings, IntegrationSettings, ROOT_DIR, Settings
 
 VALID_URL = (
     "postgresql://test_user:p%40ssword@localhost/test_db"
@@ -63,3 +63,84 @@ def test_invalid_configuration_prevents_startup(monkeypatch):
         with TestClient(main.app):
             pass
     assert "invalid-secret" not in str(error.value)
+
+
+def test_backend_secret_is_required_but_database_settings_do_not_need_it(monkeypatch):
+    monkeypatch.delenv("JWT_SECRET_KEY")
+    assert Settings(_env_file=None).sqlalchemy_url.database == "test_db"
+    monkeypatch.setenv("TEST_DATABASE_URL", VALID_URL)
+    assert IntegrationSettings(_env_file=None).sqlalchemy_url.database == "test_db"
+    with pytest.raises(ValidationError):
+        BackendSettings(_env_file=None)
+
+
+def test_missing_backend_secret_prevents_startup(monkeypatch):
+    monkeypatch.delenv("JWT_SECRET_KEY")
+    monkeypatch.setattr(main, "get_backend_settings", lambda: BackendSettings(_env_file=None))
+    with pytest.raises(ValidationError):
+        with TestClient(main.app):
+            pass
+
+
+@pytest.mark.parametrize("secret", ["", "short-secret", " " * 64, "x" * 32 + " "])
+def test_weak_or_blank_secret_is_rejected_without_echo(secret):
+    with pytest.raises(ValidationError) as error:
+        BackendSettings(jwt_secret_key=secret, _env_file=None)
+    assert "input_value" not in str(error.value)
+    assert "short-secret" not in str(error.value)
+
+
+def test_backend_settings_mask_secret_and_have_secure_defaults(monkeypatch):
+    for name in ("JWT_ALGORITHM", "JWT_ACCESS_TOKEN_EXPIRE_MINUTES", "AUTH_COOKIE_NAME",
+                 "AUTH_COOKIE_SECURE", "AUTH_COOKIE_SAMESITE", "AUTH_COOKIE_PATH", "ALLOWED_ORIGINS"):
+        monkeypatch.delenv(name)
+    settings = BackendSettings(_env_file=None)
+    secret = settings.jwt_secret_key.get_secret_value()
+    assert secret not in repr(settings)
+    assert secret not in settings.model_dump_json()
+    assert settings.jwt_algorithm == "HS256"
+    assert settings.jwt_access_token_expire_minutes == 1440
+    assert settings.auth_cookie_secure is True
+    assert settings.auth_cookie_samesite == "lax"
+    assert settings.auth_cookie_path == "/"
+
+
+@pytest.mark.parametrize("values", [
+    {"jwt_algorithm": "none"}, {"jwt_algorithm": "HS384"},
+    {"jwt_access_token_expire_minutes": 0}, {"jwt_access_token_expire_minutes": 1441},
+    {"auth_cookie_name": "bad;cookie"}, {"auth_cookie_name": "bad cookie"},
+    {"auth_cookie_path": "relative"}, {"auth_cookie_path": "/;Secure"},
+    {"auth_cookie_samesite": "none"},
+    {"allowed_origins": ["*"]}, {"allowed_origins": ["null"]},
+    {"allowed_origins": []}, {"allowed_origins": ["http://example.com"]},
+    {"allowed_origins": ["https://example.com/path"]},
+    {"allowed_origins": ["https://user:password@example.com"]},
+    {"allowed_origins": ["https://example.com:70000"]},
+    {"allowed_origins": ["https://example.com?query=yes"]},
+    {"allowed_origins": ["https://example.com#fragment"]},
+    {"allowed_origins": ["https://*.example.com"]},
+    {"allowed_origins": ["https://example.com"], "auth_cookie_secure": False},
+    {"auth_cookie_name": "__Secure-auth", "auth_cookie_secure": False},
+    {"auth_cookie_name": "__Host-auth", "auth_cookie_secure": True, "auth_cookie_path": "/api"},
+])
+def test_invalid_backend_settings_are_rejected(values):
+    with pytest.raises(ValidationError):
+        BackendSettings(_env_file=None, **values)
+
+
+def test_local_and_production_cookie_configurations():
+    local = BackendSettings(_env_file=None)
+    assert local.auth_cookie_secure is False
+    production = BackendSettings(
+        auth_cookie_secure=True, allowed_origins=["https://debugagent.example.com"], _env_file=None,
+    )
+    assert production.auth_cookie_secure is True
+
+
+def test_backend_environment_overrides_dotenv(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    file_secret = "file-only-test-key-" * 4
+    env_file.write_text(f'JWT_SECRET_KEY="{file_secret}"\nAUTH_COOKIE_SECURE=true\n', encoding="utf-8")
+    assert BackendSettings(_env_file=env_file).jwt_secret_key.get_secret_value() != file_secret
+    monkeypatch.delenv("JWT_SECRET_KEY")
+    assert BackendSettings(_env_file=env_file).jwt_secret_key.get_secret_value() == file_secret

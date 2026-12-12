@@ -1,8 +1,10 @@
 """Validated configuration loaded from the repository root and environment."""
 
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
@@ -47,6 +49,86 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Load settings at startup, rather than during module import."""
     return Settings()
+
+
+class BackendSettings(Settings):
+    """Backend-only authentication configuration; database tools use Settings."""
+
+    jwt_secret_key: SecretStr
+    jwt_algorithm: Literal["HS256"] = "HS256"
+    jwt_access_token_expire_minutes: int = Field(default=1440, ge=1440, le=1440)
+    auth_cookie_name: str = Field(
+        default="debugagent_access_token",
+        min_length=1,
+        max_length=128,
+        pattern=r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$",
+    )
+    auth_cookie_secure: bool = True
+    login_rate_limit_max_attempts: int = Field(default=5, ge=1, le=1000)
+    login_rate_limit_window_seconds: int = Field(default=60, ge=1, le=86400)
+    auth_cookie_samesite: Literal["lax"] = "lax"
+    auth_cookie_path: str = "/"
+    allowed_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:8000", "http://127.0.0.1:8000"],
+        min_length=1,
+    )
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def validate_jwt_secret(cls, value: SecretStr) -> SecretStr:
+        secret = value.get_secret_value()
+        if len(secret.encode("utf-8")) < 32 or secret != secret.strip():
+            raise ValueError("JWT_SECRET_KEY must contain at least 32 bytes with no surrounding whitespace")
+        return value
+
+    @field_validator("auth_cookie_path")
+    @classmethod
+    def validate_cookie_path(cls, value: str) -> str:
+        if not value.startswith("/") or any(ord(c) < 32 or ord(c) >= 127 or c == ";" for c in value):
+            raise ValueError("AUTH_COOKIE_PATH must be an absolute ASCII path without cookie delimiters")
+        return value
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def validate_origins(cls, values: list[str]) -> list[str]:
+        for value in values:
+            try:
+                origin = urlsplit(value)
+                valid_port = origin.port is None or 1 <= origin.port <= 65535
+            except ValueError:
+                raise ValueError("ALLOWED_ORIGINS must contain valid HTTP(S) origins") from None
+            if (
+                origin.scheme not in {"http", "https"}
+                or not origin.hostname
+                or not valid_port
+                or origin.username is not None
+                or origin.password is not None
+                or origin.path or origin.query or origin.fragment
+                or "*" in value
+                or any(c.isspace() or ord(c) < 32 for c in value)
+            ):
+                raise ValueError("ALLOWED_ORIGINS requires exact HTTP(S) origins without paths, credentials or wildcards")
+            if origin.scheme == "http" and origin.hostname not in {"localhost", "127.0.0.1", "::1"}:
+                raise ValueError("Non-loopback ALLOWED_ORIGINS must use HTTPS")
+        return values
+
+    @model_validator(mode="after")
+    def validate_cookie_security(self) -> "BackendSettings":
+        if not self.auth_cookie_secure and any(
+            urlsplit(origin).hostname not in {"localhost", "127.0.0.1", "::1"}
+            for origin in self.allowed_origins
+        ):
+            raise ValueError("AUTH_COOKIE_SECURE=false is only supported with loopback development origins")
+        if self.auth_cookie_name.startswith(("__Secure-", "__Host-")) and not self.auth_cookie_secure:
+            raise ValueError("Prefixed authentication cookies require Secure")
+        if self.auth_cookie_name.startswith("__Host-") and self.auth_cookie_path != "/":
+            raise ValueError("__Host- cookies require path /")
+        return self
+
+
+def get_backend_settings() -> BackendSettings:
+    """Validate database and backend authentication settings at startup."""
+    return BackendSettings()
 
 
 class IntegrationSettings(Settings):

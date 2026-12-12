@@ -3,15 +3,25 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 
 from backend.app.api import api_router
-from shared.config import get_settings
+from backend.app.core.exceptions import request_validation_error_handler
+from backend.app.core.rate_limiter import LoginRateLimiter
+from backend.app.middleware.origin import RequestSecurity
+from backend.app.services.auth_service import get_dummy_password_hash
+from shared.config import get_backend_settings
 from shared.database import create_database_engine, create_session_factory
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    settings = get_settings()
+    settings = get_backend_settings()
+    get_dummy_password_hash()
+    app.state.settings = settings
+    app.state.login_limiter = LoginRateLimiter(
+        settings.login_rate_limit_max_attempts, settings.login_rate_limit_window_seconds
+    )
     engine = create_database_engine(settings)
     app.state.database_engine = engine
     app.state.session_factory = create_session_factory(engine)
@@ -22,4 +32,6 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="DebugAgent", lifespan=lifespan)
+app.add_middleware(RequestSecurity)
+app.add_exception_handler(RequestValidationError, request_validation_error_handler)
 app.include_router(api_router)
