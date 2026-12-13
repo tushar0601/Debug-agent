@@ -48,6 +48,27 @@ def login(client, username="recruiter", password=PASSWORD):
     return client.post("/api/v1/auth/login", json={"username": username, "password": password})
 
 
+def test_swagger_publishes_phase_two_operations():
+    with TestClient(app) as client:
+        docs = client.get("/docs")
+        assert docs.status_code == 200 and "/openapi.json" in docs.text
+        paths = client.get("/openapi.json").json()["paths"]
+    for path, methods in {
+        "health": {"get"}, "health/db": {"get"}, "auth/login": {"post"},
+        "auth/logout": {"post"}, "auth/me": {"get"}, "users": {"get", "post"},
+        "users/{id}": {"get", "patch"},
+    }.items():
+        assert methods <= paths[f"/api/v1/{path}"].keys()
+
+
+def test_secure_cookie_is_withheld_over_http(repository, monkeypatch):
+    monkeypatch.setenv("AUTH_COOKIE_SECURE", "true")
+    with TestClient(app, base_url="https://testserver", headers={"Origin": "http://localhost:8000"}) as client:
+        assert login(client).status_code == 200
+        assert client.get("/api/v1/auth/me").status_code == 200
+        assert client.get("http://testserver/api/v1/auth/me").status_code == 401
+
+
 def test_login_me_and_logout_roundtrip(repository, account, caplog):
     with TestClient(app, headers={"Origin": "http://localhost:8000"}) as client:
         response = login(client)
@@ -96,7 +117,8 @@ def test_cookie_attributes_match_on_issue_and_delete(repository, monkeypatch, se
 
 
 @pytest.mark.parametrize("failure", ["unknown", "wrong_password", "inactive", "expired"])
-def test_login_failures_are_indistinguishable(repository, account, failure):
+def test_login_failures_are_indistinguishable(repository, account, failure, caplog):
+    caplog.set_level("DEBUG")
     password = PASSWORD
     if failure == "unknown":
         repository.get_by_username.return_value = None
@@ -111,6 +133,8 @@ def test_login_failures_are_indistinguishable(repository, account, failure):
     assert response.status_code == 401
     assert response.json() == {"detail": "Invalid credentials or account unavailable"}
     assert "set-cookie" not in response.headers
+    for secret in (password, account.password_hash):
+        assert secret not in caplog.text
 
 
 def test_unknown_user_still_verifies_a_dummy_hash(repository, monkeypatch):

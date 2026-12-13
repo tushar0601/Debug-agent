@@ -28,7 +28,7 @@ variables override the root `.env`, regardless of the working directory.
 | Variable | Purpose | Default | Sensitive |
 |---|---|---|---|
 | `DATABASE_URL` | Required Neon development connection | None | Yes |
-| `TEST_DATABASE_URL` | Separate disposable branch for opt-in migration tests | None; no fallback | Yes |
+| `TEST_DATABASE_URL` | Separate disposable branch for opt-in database tests | None; no fallback | Yes |
 | `JWT_SECRET_KEY` | Backend-only token signing key | None; required for backend startup | Yes |
 | `JWT_ALGORITHM` | Signing and verification algorithm | `HS256` only in V1 | No |
 | `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | Token lifetime | `1440` (24 hours), fixed for V1 | No |
@@ -92,15 +92,36 @@ for pooled `.neon.tech` URLs in memory without editing `.env`.
 
 ## Tests
 
+### Phase 2G acceptance checks
+
+From the repository root with the virtual environment active, run the offline suite first.
+
 ```powershell
-pytest backend/tests -q
+pytest backend/tests -q -W error
+python -m pip check
+git diff --check
 ```
 
 Regular tests use fake configuration, offline PostgreSQL DDL, and an in-memory
 SQLite table for session lifecycle checks. They do not contact Neon. The live
 PostgreSQL integration tests are skipped unless explicitly enabled.
 
-For integration tests, create a separate disposable Neon branch, then set
+For all nine Phase 2 integration tests, set `TEST_DATABASE_URL` in the root
+`.env` to a separate Neon branch at migration `0001` with an empty users table.
+The tests create synthetic users inside transactions, roll them back and check
+the table is empty again. They do not need your administrator credentials.
+
+```powershell
+pytest backend/tests/test_auth_integration.py backend/tests/test_users_integration.py backend/tests/test_user_api_integration.py backend/tests/test_authorization.py -m integration --run-db-tests -q -W error
+```
+
+Keep the file selection above. Running the entire suite with `--run-db-tests`
+also enables the destructive schema test below. If the branch contains users,
+switch to an empty test branch. Preserve existing accounts.
+
+### Phase 1 migration test (destructive)
+
+For the migration test, create a separate disposable Neon branch, then set
 `TEST_DATABASE_URL` in `.env`. Neon branches can inherit existing data: use an
 empty development/test branch, not a copy containing data you need. The test
 rejects the development target, unrelated public tables/views/enums, and
@@ -183,7 +204,7 @@ Verified on 11 December 2026:
   and Alembic reported no pending schema differences.
 
 Phase 1 is complete. Its acceptance results above are historical; see the
-current Phase 2A verification below.
+Phase 2G checks under Tests for current verification commands.
 
 ## Phase 2A: security utilities
 
@@ -250,8 +271,7 @@ pagination (default 20, maximum 100), and explicit partial updates. It accepts
 already-hashed passwords, flushes but never commits, and leaves transaction
 ownership to its caller. Omitted expiry preserves it; explicit None clears it.
 Role and username cannot be changed through the update method. Repository
-objects are internal and contain hashes; future API schemas must select safe
-response fields rather than serializing these objects indiscriminately.
+objects contain hashes. API responses use an explicit set of safe user fields.
 
 Run the repository/bootstrap integration tests on the separate test branch:
 
@@ -416,5 +436,16 @@ the status code. Keep passwords and tokens out of URLs.
    listing users returns 403.
 5. In the admin window PATCH the recruiter with `{"is_active":false}`.
    Refresh `/me` in the private window and expect 401. Log out of both sessions.
+
+### Troubleshooting authentication
+
+| Symptom | What to check |
+|---|---|
+| 401 immediately after login | Keep the same hostname throughout. Check the cookie path is `/` and use `AUTH_COOKIE_SECURE=false` only on local HTTP. Restart the server after editing the root `.env`. |
+| 403 on login or logout | Match the browser scheme, host and port to an entry in `ALLOWED_ORIGINS`. For CLI requests include that exact `Origin`. |
+| 403 on user management | Check `GET /api/v1/auth/me` for an active ADMIN session. |
+| 422 on creation or update | Use a 6-128 character password. Remove extra fields and supply a future timezone-aware expiry or null. |
+| 429 on login | Wait the number of seconds in `Retry-After`. All sessions on one IP share the limit. |
+| 503 | Check `/api/v1/health/db` and the Neon branch configuration without printing credentials. |
 
 Detailed design and development notes are under local, Git-ignored `docs/`.

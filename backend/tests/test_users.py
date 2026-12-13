@@ -67,6 +67,44 @@ def test_creation_defaults_hash_and_safe_response(api):
     repo.session.commit.assert_called_once()
 
 
+@pytest.mark.parametrize("length,valid", [(5, False), (6, True), (128, True), (129, False)])
+def test_create_and_reset_password_boundaries(api, length, valid):
+    client, repo, admin = api
+    password = "x" * length
+    created = client.post(URL, json=BODY | {"password": password})
+    reset = client.patch(f"{URL}/{admin.id}", json={"password": password})
+    if valid:
+        assert (created.status_code, reset.status_code) == (201, 200)
+        for operation in (repo.create, repo.update):
+            assert verify_password(password, operation.call_args.kwargs["password_hash"])
+    else:
+        assert (created.status_code, reset.status_code) == (422, 422)
+        repo.create.assert_not_called()
+        repo.update.assert_not_called()
+
+
+def test_admin_responses_and_logs_exclude_credentials(api, caplog):
+    client, repo, admin = api
+    caplog.set_level("DEBUG")
+    token = client.cookies[app.state.settings.auth_cookie_name]
+    repo.list.return_value = [admin]
+    repo.count.return_value = 1
+    path = f"{URL}/{admin.id}"
+    responses = [
+        client.post(URL, json=BODY), client.get(URL), client.get(path),
+        client.patch(path, json={"password": "reset-probe"}),
+    ]
+    assert [r.status_code for r in responses] == [201, 200, 200, 200]
+    created_hash = repo.create.call_args.kwargs["password_hash"]
+    reset_hash = repo.update.call_args.kwargs["password_hash"]
+    repo.update.side_effect = RuntimeError(f"{token} {reset_hash} reset-probe")
+    failure = client.patch(path, json={"password": "reset-probe"})
+    assert failure.status_code == 500
+    output = caplog.text + failure.text + "".join(r.text for r in responses)
+    for secret in (token, admin.password_hash, BODY["password"], "reset-probe", created_hash, reset_hash):
+        assert secret not in output
+
+
 def test_duplicate_rolls_back(api):
     client, repo, _ = api
     repo.create.side_effect = DuplicateUsernameError("private detail")
