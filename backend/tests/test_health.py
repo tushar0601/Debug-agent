@@ -73,6 +73,12 @@ def test_lifespan_disposes_engine_without_connecting_at_startup(monkeypatch, fai
     def run_client():
         with TestClient(app) as client:
             assert client.get("/api/v1/health").status_code == 200
+            scheduler = app.state.recovery_scheduler
+            assert scheduler.running
+            task, = scheduler.get_jobs()
+            assert task.id == "job-recovery" and task.max_instances == 1 and task.coalesce
+            assert task.trigger.interval.total_seconds() == 30
+            assert task.args == (app.state.session_factory, 60)
             assert app.state.session_factory.kw["bind"] is engine
             engine.connect.assert_not_called()
             engine.dispose.assert_not_called()
@@ -84,4 +90,5 @@ def test_lifespan_disposes_engine_without_connecting_at_startup(monkeypatch, fai
             run_client()
     else:
         run_client()
+    assert not app.state.recovery_scheduler.running
     engine.dispose.assert_called_once()

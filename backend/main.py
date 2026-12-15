@@ -9,6 +9,7 @@ from backend.app.api import api_router
 from backend.app.core.exceptions import request_validation_error_handler
 from backend.app.core.rate_limiter import LoginRateLimiter
 from backend.app.middleware.origin import RequestSecurity
+from backend.app.scheduler.job_recovery import start_recovery
 from backend.app.services.auth_service import get_dummy_password_hash
 from shared.config import get_backend_settings
 from shared.database import create_database_engine, create_session_factory
@@ -26,7 +27,12 @@ async def lifespan(app: FastAPI):
     app.state.database_engine = engine
     app.state.session_factory = create_session_factory(engine)
     try:
-        yield
+        scheduler = start_recovery(app.state.session_factory, settings)
+        app.state.recovery_scheduler = scheduler
+        try:
+            yield
+        finally:
+            scheduler.shutdown(wait=True)
     finally:
         engine.dispose()
 

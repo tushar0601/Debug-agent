@@ -1,11 +1,19 @@
 # DebugAgent
 
 An invite-only application for investigating and fixing bugs in reviewed GitHub
-repositories. The current implementation covers the FastAPI foundation, shared
-configuration/models, initial PostgreSQL migration, Phase 2A security
-utilities, administrator bootstrap, cookie authentication and admin-only
-user management. Job processing, the worker, sandbox,
-and frontend are not implemented yet.
+repositories. FastAPI handles cookie authentication, user management and job
+APIs. A standalone worker consumes a PostgreSQL queue and records simulated
+progress. The backend recovers abandoned jobs.
+
+**In Phase 3, COMPLETED means the simulation finished.** No repository
+was fetched, no code or tests were run against the submitted repository and
+no AI service was called. Patch downloads use test fixtures only. Repository
+allowlisting, cloning, sandbox execution, real fixes and a frontend remain
+future work.
+
+For the complete test workflow see [Phase 3H acceptance](#phase-3h-acceptance).
+For a manual demo follow local setup, then [submit through Swagger](#phase-3b---submit-and-inspect-jobs)
+and [start the worker](#phase-3c---standalone-simulation-worker).
 
 ## Local setup (PowerShell)
 
@@ -14,12 +22,21 @@ Run commands from the repository root. Verified with Python 3.13.
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -r backend/requirements.txt
+python -m pip install -r backend/requirements.txt -r worker/requirements.txt
 ```
 
 If you do not already have `.env`, copy `.env.example` to `.env`. Set
 `DATABASE_URL` to your Neon development connection URL. Keep credentials local;
 `.env` is ignored by Git and Docker. Do not overwrite an existing `.env`.
+
+### PostgreSQL on Neon
+
+Neon hosts PostgreSQL for this project. Select the development branch in Neon
+and use its connection string in the root `.env`. No local PostgreSQL service
+or Compose database is needed. Connect with Alembic below to initialize the
+schema and check `/api/v1/health/db` after starting the API. If the compute
+was idle, allow time for the first connection. Use a different, empty branch
+for automated tests.
 
 Configuration accepts `postgresql://` or `postgresql+psycopg://`, requires TLS
 and channel binding, and explicitly selects Psycopg 3. Process environment
@@ -39,6 +56,12 @@ variables override the root `.env`, regardless of the working directory.
 | `ALLOWED_ORIGINS` | Allowed browser origins | Localhost and 127.0.0.1 on port 8000 | No |
 | `LOGIN_RATE_LIMIT_MAX_ATTEMPTS` | Attempts per IP (1–1000) | 5 | No |
 | `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | Rolling window (1–86400 seconds) | 60 | No |
+| `WORKER_POLL_INTERVAL_SECONDS` | Worker idle queue check interval | 2 seconds | No |
+| `JOB_TIMEOUT_SECONDS` | Worker execution deadline from claim | 300 seconds | No |
+| `WORKER_HEARTBEAT_INTERVAL_SECONDS` | Worker check-in interval | 10 seconds | No |
+| `JOB_HEARTBEAT_STALE_SECONDS` | Age at which a heartbeat is stale | 60 seconds | No |
+| `JOB_RECOVERY_INTERVAL_SECONDS` | Backend stale-job scan interval | 30 seconds | No |
+| `MAX_ISSUE_DESCRIPTION_LENGTH` | Backend issue length limit | 5000 characters | No |
 
 Preserve `sslmode=require&channel_binding=require` from the Neon connection
 string. `sslmode=verify-ca` and `verify-full` are also accepted. Backend startup
@@ -68,7 +91,15 @@ rejected. Origin lists use JSON syntax in `.env`.
 alembic -c backend/alembic.ini upgrade head
 alembic -c backend/alembic.ini current
 alembic -c backend/alembic.ini check
-python -m uvicorn backend.main:app --reload --no-proxy-headers --no-access-log
+```
+
+On a fresh development database only, bootstrap the first administrator with
+`python -m scripts.create_admin --username your_admin_name` and enter the password
+at the hidden prompts. Skip bootstrap when an administrator already exists.
+Start the API with one scheduler process.
+
+```powershell
+python -m uvicorn backend.main:app --workers 1 --no-proxy-headers --no-access-log
 ```
 
 - `GET /api/v1/health`: process liveness.
@@ -90,21 +121,317 @@ run migrations or create tables. Alembic owns schema changes. Normal runtime
 uses the configured connection; migration operations derive the direct endpoint
 for pooled `.neon.tech` URLs in memory without editing `.env`.
 
-## Tests
+## Phase 3A - Job configuration
 
-### Phase 2G acceptance checks
+The six job settings above are optional positive integers. Existing root `.env`
+files work without edits. Both services validate the heartbeat interval and stale
+threshold together. Use the same pair in each environment and keep the interval
+strictly below the threshold. The default 10-second interval leaves room for
+delayed check-ins before a heartbeat becomes stale at 60 seconds.
 
-From the repository root with the virtual environment active, run the offline suite first.
+`get_worker_settings()` uses the same Neon `DATABASE_URL` as FastAPI and
+requires no JWT secret. Database-only tools remain independent of job settings.
+Phase 3B uses the issue limit during submission. The worker simulates execution.
+The worker enforces the execution deadline. FastAPI checks for stale jobs while running.
+
+Revision `0001` already stores ownership, heartbeat, cancellation, results and
+timings. V1 will use one sequential worker. The existing partial unique index
+allows one pending or running job per user. It does not limit the total number
+of workers. The execution timeout is configured per worker, with no per-job
+snapshot. Patches use the existing `final_patch` text column.
+
+Run the configuration tests without connecting to Neon.
 
 ```powershell
-pytest backend/tests -q -W error
+pytest backend/tests/test_config.py -q -W error
+```
+
+## Phase 3B - Submit and inspect jobs
+
+Use a disposable development account for manual checks. Jobs stay PENDING
+until the standalone worker claims them. Each submission uses a daily quota slot.
+
+1. Start FastAPI and open `http://127.0.0.1:8000/docs`. Sign in through
+   `POST /api/v1/auth/login` and use the same browser window for the jobs routes.
+2. Execute `POST /api/v1/jobs` with this illustrative JSON body.
+
+```json
+{
+  "repository_url": "https://github.com/example/demo",
+  "branch": "main",
+  "issue_description": "The total is incorrect when the cart is empty."
+}
+```
+
+3. Expect 201 and copy the returned `id` into `GET /api/v1/jobs/{id}`.
+4. Try `GET /api/v1/jobs?status=PENDING&limit=20&offset=0`. Users see their own
+   submissions. Administrators can list and retrieve all jobs.
+
+The API validates URL syntax only. It does not contact GitHub, check visibility,
+clone anything or execute the issue. Use only reviewed public repositories.
+Omitting `branch` selects `main`. The issue must contain non-whitespace text
+within the configured character limit. Keep secrets out of submissions.
+
+The API locks the current user row, rechecks the account and counts all jobs
+submitted since midnight UTC, including failed, timed-out and cancelled jobs.
+Quota exhaustion returns 429. Otherwise an existing pending or running job
+returns 409. Rejected submissions consume no quota.
+
+## Phase 3C - Standalone simulation worker
+
+Start FastAPI as above. In another PowerShell terminal at the repository root,
+activate the same environment and run one worker.
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r worker/requirements.txt
+python -m worker.main
+```
+
+The worker uses the root `DATABASE_URL`. It will process **all pending jobs**
+on that database, including earlier submissions. It needs no JWT or AI key.
+Use Ctrl+C to request shutdown after the current simulation. Start only **one**
+worker per database. Each process handles one job at a time. Row locking stops
+two processes claiming the same job but permits them to claim different jobs.
+
+Submit a job as described above. Poll `GET /api/v1/jobs/{id}` every two seconds
+or watch the worker logs. Expect PENDING, RUNNING and then COMPLETED. A fast
+transition may occur between reads. Completion means three simulated steps
+finished, with about three seconds of simulated work plus database time.
+No repository is contacted, code changed, tests run, patch created or tokens used.
+Tests can inject a failure through the executor's Python-only fail_at argument.
+
+When idle the worker waits WORKER_POLL_INTERVAL_SECONDS (default 2). It picks
+the oldest available pending row by created_at and UUID. FOR UPDATE locks it
+and SKIP LOCKED passes rows held by another transaction. Selection and assignment
+of RUNNING, worker ID, start time and initial heartbeat share one transaction.
+The commit releases the lock before execution. Each step uses a new transaction
+that checks current ownership. Only the current owner of a RUNNING job can
+finalize it. Failed jobs are never automatically retried.
+
+A separate heartbeat thread renews ownership during execution. If the
+process stops unexpectedly, the backend detects stale jobs as described in
+Phase 3F below. Restarting a worker never requeues an abandoned job.
+
+## Phase 3D - Inspect job progress
+
+In Swagger, sign in as the submitter or an administrator. Use the job UUID
+from the submission response for `{id}`.
+
+1. Execute `GET /api/v1/jobs/{id}/steps`. The response is an array in execution
+   order. An empty array means no visible steps have been persisted yet.
+2. Use the last returned `step_number` as `after_step_index` on the next call.
+   For example, `?after_step_index=1` returns steps 2 and 3 once both exist.
+   Keep the cursor unchanged on an empty result. Store it separately per job.
+3. Copy a step's UUID from its `id` field into
+   `GET /api/v1/jobs/{id}/steps/{step_id}` to inspect that event.
+4. Poll job detail and steps every two seconds while active. After the job
+   reaches a terminal status, fetch steps once more to pick up the last event.
+
+The simulator records each step after it finishes. The API serves public labels
+and timing information only. Raw tool inputs, outputs and internal logs stay
+private. A step UUID under a different job returns 404 even for administrators.
+
+```powershell
+pytest backend/tests/test_agent_steps.py -q -W error
+pytest backend/tests/test_jobs_integration.py -k worker_progress --run-db-tests -q -W error
+```
+
+The second command requires the migrated, empty Neon test branch described
+below. It runs the consumer inside the test and rolls back the test records.
+
+## Phase 3E - Cancel a job or verify its timeout
+
+In Swagger, sign in as the owner or an administrator. Use the job UUID with
+`POST /api/v1/jobs/{id}/cancel`. No body is needed. A trusted Origin is required.
+
+| State when PostgreSQL applies the request | HTTP | Result |
+|---|---|---|
+| PENDING | 200 | Immediately CANCELLED with a completion timestamp |
+| RUNNING | 202 | Still RUNNING with cancel_requested true until the worker stops |
+| COMPLETED, FAILED, CANCELLED or TIMED_OUT | 409 | Terminal result preserved |
+
+Repeat requests while RUNNING are accepted. Poll job detail after a 202.
+The worker checks cancellation when writing a step and again when finalizing.
+If cancellation commits first, it wins over success, failure or timeout.
+If completion commits first, cancellation returns 409. Previously recorded
+steps stay available. The account's active slot is released at the terminal
+transition. Cancelled and timed-out jobs still count toward the UTC daily limit.
+
+### Reproduce with the simulator
+
+Use an isolated development account with available quota and no unrelated
+pending jobs. The worker always uses DATABASE_URL, not TEST_DATABASE_URL.
+
+1. Stop the worker with Ctrl+C. Submit a job and cancel it before starting
+   the worker. Check that status is CANCELLED and started_at is null.
+2. Submit another job. Prepare the cancellation request in Swagger before
+   starting the worker. Execute it as soon as the worker logs the claim.
+   Check for 202, then CANCELLED. If the short simulation already completed,
+   the expected response is 409. Stop the worker before the next check.
+3. For timeout, start one worker with a temporary one-second deadline in its
+   own PowerShell terminal. Submit a job and check for TIMED_OUT and the
+   message "Job timed out". Stop with Ctrl+C to restore the previous setting.
+
+```powershell
+$previousTimeout = $env:JOB_TIMEOUT_SECONDS
+try {
+    $env:JOB_TIMEOUT_SECONDS = "1"
+    python -m worker.main
+} finally {
+    $env:JOB_TIMEOUT_SECONDS = $previousTimeout
+}
+```
+
+The normal budget is 300 seconds from claim. A monotonic timer excludes
+queue time and avoids wall-clock adjustments. The simulator caps each wait
+to the remaining budget and closes its generator on exit. Database latency
+can delay the visible terminal update. Future external calls will need their
+own deadlines. An offline worker cannot acknowledge a running cancellation.
+
+For repeatable checks on the separate empty, migrated test branch, with no
+other workers using that branch, run the following serially.
+
+```powershell
+pytest backend/tests/test_jobs_integration.py worker/tests/test_worker_integration.py --run-db-tests -q -W error
+```
+
+## Phase 3F - Worker heartbeat and crash recovery
+
+Install the updated backend requirements in the project virtual environment.
+Start exactly one FastAPI process per database for V1 and one standalone worker
+in a second terminal. The example below starts the API without a reloader.
+
+```powershell
+python -m pip install -r backend/requirements.txt
+python -m uvicorn backend.main:app --workers 1 --no-proxy-headers --no-access-log
+```
+
+```powershell
+python -m worker.main
+```
+
+FastAPI starts one in-memory APScheduler interval job during startup and
+waits for it to shut down before disposing the database engine. It coalesces
+missed intervals and runs at most one scan at a time **per process**. Multiple
+API replicas or Uvicorn workers would each start another scheduler. Do not
+run multiple instances against the same database in V1.
+
+The claim sets the first heartbeat. During execution a separate thread opens
+a short transaction every `WORKER_HEARTBEAT_INTERVAL_SECONDS` (10 by default).
+Only the current worker can refresh a RUNNING job. A typical three-second
+simulation completes before its first periodic update. If ownership is lost,
+the executor stops at a safe boundary. Progress and final writes also verify
+ownership in PostgreSQL.
+
+Every `JOB_RECOVERY_INTERVAL_SECONDS` (30 by default), the backend marks
+RUNNING jobs older than `JOB_HEARTBEAT_STALE_SECONDS` (60 by default) since
+the last heartbeat as FAILED. If heartbeat is missing, the scan uses start
+time, then creation time. PostgreSQL evaluates freshness and status in one
+conditional update. This protects a heartbeat committed while a scan waits.
+The usual detection delay is 60-90 seconds from the last heartbeat. An API
+outage or database connectivity problem can delay recovery. A long worker
+connectivity outage can also cause recovery even if the process is alive.
+
+Recovered jobs retain their history and quota usage, release the active
+slot and are never automatically retried. Recovery also applies to abandoned
+RUNNING jobs with a pending cancellation. No Docker access is needed. Phase 4
+will define trusted cleanup of abandoned workspaces outside the public API.
+
+### Reproduce a worker crash safely
+
+Use an empty, migrated, separate `TEST_DATABASE_URL` branch with no other
+workers or API processes connected to it. Run from the repository root.
+
+```powershell
+pytest backend/tests/test_recovery_integration.py -k crash_and_restart --run-db-tests -q -W error
+```
+
+This opt-in test starts the FastAPI lifespan and submits a synthetic job,
+then launches its own worker with one-second heartbeats. It observes a renewal,
+kills that subprocess, checks the heartbeat stops and waits for FAILED using
+a five-second stale threshold and one-second scans. It verifies late writes
+are rejected, restarts the worker, and verifies a new job finishes while the
+original stays failed. It removes its test rows and checks cleanup. The short
+intervals are local to the test. Ctrl+C in normal use is a graceful stop.
+
+## Phase 3G - Download a job patch
+
+Sign in as the job owner or a verified administrator. Check
+`GET /api/v1/jobs/{id}` for the summary, safe test counts and `patch_available`.
+When true, execute `GET /api/v1/jobs/{id}/patch` using the same session.
+The response is a UTF-8 text attachment named `debugagent-<job-uuid>.patch`.
+The API reads the existing PostgreSQL text column directly. No artifact
+directory or additional environment variable is required.
+
+The simulator produces no patches, so a normal simulated job reports
+`patch_available: false` and returns 404 on download. A patch being present
+does not establish that it fixes the issue. Review any patch before applying it.
+
+The following checks use synthetic content. The second command runs the
+download fixture inside a rollback-only transaction on the isolated, empty,
+migrated Neon test branch. It leaves no demo patch for subsequent downloads.
+
+```powershell
+pytest backend/tests/test_jobs.py -k patch -q -W error
+pytest backend/tests/test_jobs_integration.py -k patch_download --run-db-tests -q -W error
+```
+
+## Phase 3H acceptance
+
+On 15 December 2026 the offline run passed 365 tests and skipped 23 opt-in
+tests. All 13 Phase 3 PostgreSQL tests passed separately on Neon. The remaining
+opt-in tests cover earlier phases. Alembic found no drift at revision 0001.
+A read-only check confirmed zero users, jobs and steps on the test branch
+after cleanup. Dependency and Git whitespace checks passed.
+
+Use the activated virtual environment at the repository root. No manually
+started API or worker is needed for these tests. Run the offline checks first.
+
+```powershell
+pytest -q -W error
 python -m pip check
 git diff --check
 ```
 
+For live testing, set `TEST_DATABASE_URL` to a separate empty Neon branch.
+Check that it did not inherit accounts or jobs from its parent. Do not clear
+a populated branch to make the tests pass. Stop other processes using the
+test branch and run the following commands serially. The schema and connection
+checks below explicitly select the test target.
+
+```powershell
+alembic -c backend/alembic.ini -x target=test current
+# Uncomment only for a new, empty test database below revision 0001
+# alembic -c backend/alembic.ini -x target=test upgrade head
+alembic -c backend/alembic.ini -x target=test check
+pytest backend/tests/test_jobs_integration.py backend/tests/test_recovery_integration.py worker/tests/test_worker_integration.py --run-db-tests -q -W error
+```
+
+Keep the file selection above. A blanket `pytest --run-db-tests` includes the
+destructive Phase 1 migration test. The Phase 3 suite uses rollback where
+possible. Separate connections and subprocesses require committed data, so
+those tests remove their own rows and check cleanup. A forced interruption
+can leave synthetic data behind.
+
+| What to verify | Where it runs |
+|---|---|
+| Cookie login, submission, real worker process, progress cursor, terminal results and logout | `backend/tests/test_recovery_integration.py -k authenticated_job_lifecycle` |
+| Kill after renewal, detect failure and restart without retry | `backend/tests/test_recovery_integration.py -k crash_and_restart` |
+| Quota races, ownership, pagination, cancellation, timeout, step access and patch fixture | `backend/tests/test_jobs_integration.py` |
+| FIFO, competing claims, transaction release, failure, stale owners and heartbeat races | `worker/tests/test_worker_integration.py` |
+
+The HTTP tests use FastAPI TestClient with the application lifespan. The
+process tests launch `python -m worker.main` against the test branch.
+For a manual walkthrough use the Phase 3B through 3G sections above.
+
+## Additional test commands
+
 Regular tests use fake configuration, offline PostgreSQL DDL, and an in-memory
 SQLite table for session lifecycle checks. They do not contact Neon. The live
 PostgreSQL integration tests are skipped unless explicitly enabled.
+
+### Phase 2G acceptance checks
 
 For all nine Phase 2 integration tests, set `TEST_DATABASE_URL` in the root
 `.env` to a separate Neon branch at migration `0001` with an empty users table.
@@ -118,6 +445,32 @@ pytest backend/tests/test_auth_integration.py backend/tests/test_users_integrati
 Keep the file selection above. Running the entire suite with `--run-db-tests`
 also enables the destructive schema test below. If the branch contains users,
 switch to an empty test branch. Preserve existing accounts.
+
+### Phase 3B job integration tests
+
+Use the separate, migrated `TEST_DATABASE_URL` branch at revision `0001`
+with an empty users table and no worker running. Run these tests serially.
+The visibility test rolls back. The concurrency test commits one synthetic
+account and its job so two connections can observe the same rows. It removes
+only that account and its jobs and verifies cleanup. An interrupted test run
+can leave synthetic rows behind.
+
+```powershell
+pytest backend/tests/test_jobs_integration.py --run-db-tests -q -W error
+```
+
+### Phase 3C worker integration tests
+
+Stop other workers on the isolated test branch. Use a migrated, empty
+`TEST_DATABASE_URL` distinct from the development database. These tests use
+real PostgreSQL connections with overlapping transactions. They commit synthetic
+accounts, jobs and steps, remove only their own records and verify cleanup.
+Run serially. Forced termination can leave fixture rows behind.
+
+```powershell
+pytest worker/tests -q -W error
+pytest worker/tests/test_worker_integration.py --run-db-tests -q -W error
+```
 
 ### Phase 1 migration test (destructive)
 
@@ -162,7 +515,7 @@ alembic -c backend/alembic.ini revision --autogenerate -m describe_change
 
 `downgrade base` removes application tables and data. Use the guarded integration
 test for rollback verification; do not run a downgrade against development data
-you need. The worker will reuse `shared/` and will not own a second migration tree.
+you need. The worker reuses `shared/` and will not own a second migration tree.
 
 ## Troubleshooting
 
@@ -222,7 +575,7 @@ The helpers do not log plaintext passwords, hashes, tokens or signing keys.
 
 The backend loads `BackendSettings` at startup. `Settings` and
 `IntegrationSettings` remain independent of JWT configuration, so database
-tools and the future worker do not require the signing secret.
+tools and the worker do not require the signing secret.
 
 Verification: **100 passed, 1 intentionally skipped**, no warnings with
 `pytest backend/tests -q -W error`; `pip check` passed. Startup and liveness
@@ -255,8 +608,8 @@ choose another quota:
 python -m scripts.create_admin --username your_admin_name --daily-job-limit 7
 ```
 
-Administrator status does not bypass the future job quota. A limit of 0 means
-no job submissions once quota enforcement is implemented in Phase 3. Database
+Administrators have the same quota rules as other users. A limit of 0 blocks
+new submissions. Database
 configuration is required; JWT configuration is not required by this script.
 
 An existing username is never overwritten or promoted. Any existing ADMIN,
@@ -403,12 +756,12 @@ pytest backend/tests/test_user_api_integration.py backend/tests/test_users_integ
 Every write, including login and logout, requires exactly one `Origin` matching
 `ALLOWED_ORIGINS` by scheme, host and port. Missing, duplicate, null and untrusted
 origins return 403. CLI and test clients must supply the header explicitly.
-Login, user creation and user updates require `Content-Type: application/json`
+Login, user creation, user updates and job submission require `Content-Type: application/json`
 (400 otherwise). Logout needs no body. Reads work without an Origin header.
 
 Credentialed CORS permits GET, POST, PATCH and OPTIONS for configured origins.
 Use Accept and Content-Type headers and include credentials for browser requests.
-Rejected CORS preflights return 400. The browser can read `Retry-After` on
+Rejected CORS preflights return 400. The browser can read `Retry-After` and `Content-Disposition` on
 allowed origins.
 
 After the origin check, each login request counts toward a rolling limit of

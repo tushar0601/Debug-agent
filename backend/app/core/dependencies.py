@@ -1,6 +1,7 @@
 """Request-scoped sessions and current-account authentication."""
 
 from collections.abc import Iterator
+from uuid import UUID
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
@@ -10,6 +11,8 @@ from backend.app.services.auth_service import account_is_available
 from shared.config import BackendSettings
 from shared.enums import UserRole
 from shared.models import User
+from shared.repositories.agent_step_repository import AgentStepRepository
+from shared.repositories.job_repository import JobRepository
 from shared.repositories.user_repository import UserRepository
 
 
@@ -25,6 +28,14 @@ def get_session(request: Request) -> Iterator[Session]:
 
 def get_user_repository(session: Session = Depends(get_session)) -> UserRepository:
     return UserRepository(session)
+
+
+def get_job_repository(session: Session = Depends(get_session)) -> JobRepository:
+    return JobRepository(session)
+
+
+def get_agent_step_repository(session: Session = Depends(get_session)) -> AgentStepRepository:
+    return AgentStepRepository(session)
 
 
 def get_token_claims(request: Request, settings: BackendSettings = Depends(get_auth_settings)) -> AccessTokenClaims:
@@ -44,6 +55,14 @@ def get_current_user(claims: AccessTokenClaims = Depends(get_token_claims),
     if not account_is_available(user):
         raise HTTPException(status_code=401, detail="Not authenticated")
     return user
+
+
+def owner_filter(user: User = Depends(get_current_user),
+                 claims: AccessTokenClaims = Depends(get_token_claims)) -> UUID | None:
+    """Only verified administrators may read jobs across accounts."""
+    if user.role == claims.role == UserRole.ADMIN:
+        return None
+    return user.id
 
 
 def require_admin(user: User = Depends(get_current_user),

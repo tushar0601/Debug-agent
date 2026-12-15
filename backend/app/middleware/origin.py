@@ -28,7 +28,7 @@ class RequestSecurity:
             self.cors = CORSMiddleware(
                 self.dispatch, allow_origins=settings.allowed_origins,
                 allow_credentials=True, allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
-                allow_headers=["Content-Type", "Accept"], expose_headers=["Retry-After"],
+                allow_headers=["Content-Type", "Accept"], expose_headers=["Retry-After", "Content-Disposition"],
             )
             self.settings = settings
         await self.cors(scope, receive, send)
@@ -50,7 +50,7 @@ class RequestSecurity:
                     response = JSONResponse({"detail": "Too many login attempts"}, 429,
                                             headers={"Retry-After": str(wait)})
                     return await response(scope, receive, send)
-            if login or path == "/api/v1/users" or scope["method"] == "PATCH":
+            if login or path in {"/api/v1/users", "/api/v1/jobs"} or scope["method"] == "PATCH":
                 types = headers.getlist("content-type")
                 if len(types) != 1 or types[0].split(";", 1)[0].strip().lower() != "application/json":
                     return await JSONResponse({"detail": "Expected application/json"}, 400)(scope, receive, send)

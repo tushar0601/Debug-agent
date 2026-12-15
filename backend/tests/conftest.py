@@ -18,6 +18,12 @@ def isolated_database_url(monkeypatch, request):
         "?sslmode=require&channel_binding=require",
     )
     # Test-only values override any local secrets and backend configuration.
+    monkeypatch.setenv("WORKER_POLL_INTERVAL_SECONDS", "2")
+    monkeypatch.setenv("JOB_TIMEOUT_SECONDS", "300")
+    monkeypatch.setenv("WORKER_HEARTBEAT_INTERVAL_SECONDS", "10")
+    monkeypatch.setenv("JOB_HEARTBEAT_STALE_SECONDS", "60")
+    monkeypatch.setenv("JOB_RECOVERY_INTERVAL_SECONDS", "30")
+    monkeypatch.setenv("MAX_ISSUE_DESCRIPTION_LENGTH", "5000")
     monkeypatch.setenv("JWT_SECRET_KEY", "test-only-signing-key-never-use-in-production-0123456789abcdef")
     monkeypatch.setenv("JWT_ALGORITHM", "HS256")
     monkeypatch.setenv("LOGIN_RATE_LIMIT_MAX_ATTEMPTS", "5")
@@ -28,18 +34,6 @@ def isolated_database_url(monkeypatch, request):
     monkeypatch.setenv("AUTH_COOKIE_SAMESITE", "lax")
     monkeypatch.setenv("AUTH_COOKIE_PATH", "/")
     monkeypatch.setenv("ALLOWED_ORIGINS", '["http://localhost:8000","http://127.0.0.1:8000"]')
-
-
-def pytest_addoption(parser):
-    parser.addoption("--run-db-tests", action="store_true", default=False,
-                     help="Run destructive migrations on the separate TEST_DATABASE_URL target")
-
-
-def pytest_collection_modifyitems(config, items):
-    if not config.getoption("--run-db-tests"):
-        for item in items:
-            if "integration" in item.keywords:
-                item.add_marker(pytest.mark.skip(reason="requires --run-db-tests and a disposable test database"))
 
 
 @pytest.fixture

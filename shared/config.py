@@ -51,8 +51,35 @@ def get_settings() -> Settings:
     return Settings()
 
 
-class BackendSettings(Settings):
-    """Backend-only authentication configuration; database tools use Settings."""
+class HeartbeatSettings(Settings):
+    """Both processes must agree on how often a healthy worker checks in."""
+
+    worker_heartbeat_interval_seconds: int = Field(default=10, gt=0)
+    job_heartbeat_stale_seconds: int = Field(default=60, gt=0)
+
+    @model_validator(mode="after")
+    def validate_heartbeat_window(self) -> "HeartbeatSettings":
+        if self.worker_heartbeat_interval_seconds >= self.job_heartbeat_stale_seconds:
+            raise ValueError("WORKER_HEARTBEAT_INTERVAL_SECONDS must be less than JOB_HEARTBEAT_STALE_SECONDS")
+        return self
+
+
+class WorkerSettings(HeartbeatSettings):
+    """Standalone worker configuration, independent of backend credentials."""
+
+    worker_poll_interval_seconds: int = Field(default=2, gt=0)
+    job_timeout_seconds: int = Field(default=300, gt=0)
+
+
+def get_worker_settings() -> WorkerSettings:
+    return WorkerSettings()
+
+
+class BackendSettings(HeartbeatSettings):
+    """API authentication, job submission and recovery configuration."""
+
+    max_issue_description_length: int = Field(default=5000, gt=0)
+    job_recovery_interval_seconds: int = Field(default=30, gt=0)
 
     jwt_secret_key: SecretStr
     jwt_algorithm: Literal["HS256"] = "HS256"
@@ -127,7 +154,7 @@ class BackendSettings(Settings):
 
 
 def get_backend_settings() -> BackendSettings:
-    """Validate database and backend authentication settings at startup."""
+    """Validate database and API settings at startup."""
     return BackendSettings()
 
 

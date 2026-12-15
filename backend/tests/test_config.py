@@ -5,7 +5,9 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from backend import main
-from shared.config import BackendSettings, IntegrationSettings, ROOT_DIR, Settings
+from shared.config import (
+    ROOT_DIR, BackendSettings, IntegrationSettings, Settings, WorkerSettings, get_worker_settings,
+)
 
 VALID_URL = (
     "postgresql://test_user:p%40ssword@localhost/test_db"
@@ -144,3 +146,60 @@ def test_backend_environment_overrides_dotenv(tmp_path, monkeypatch):
     assert BackendSettings(_env_file=env_file).jwt_secret_key.get_secret_value() != file_secret
     monkeypatch.delenv("JWT_SECRET_KEY")
     assert BackendSettings(_env_file=env_file).jwt_secret_key.get_secret_value() == file_secret
+
+
+JOB_DEFAULTS = {
+    "worker_poll_interval_seconds": (WorkerSettings, 2),
+    "job_timeout_seconds": (WorkerSettings, 300),
+    "worker_heartbeat_interval_seconds": (WorkerSettings, 10),
+    "job_heartbeat_stale_seconds": (BackendSettings, 60),
+    "job_recovery_interval_seconds": (BackendSettings, 30),
+    "max_issue_description_length": (BackendSettings, 5000),
+}
+
+
+@pytest.mark.parametrize("field", JOB_DEFAULTS)
+def test_job_setting_defaults_and_overrides(field, monkeypatch, tmp_path):
+    model, default = JOB_DEFAULTS[field]
+    name = field.upper()
+    monkeypatch.delenv(name)
+    assert getattr(model(_env_file=None), field) == default
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"{name}={default + 1}\n", encoding="utf-8")
+    assert getattr(model(_env_file=env_file), field) == default + 1
+    monkeypatch.setenv(name, str(default + 2))
+    assert getattr(model(_env_file=env_file), field) == default + 2
+
+
+@pytest.mark.parametrize("field", JOB_DEFAULTS)
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "invalid"])
+def test_job_settings_require_positive_integers(field, value, monkeypatch):
+    model, _ = JOB_DEFAULTS[field]
+    monkeypatch.setenv(field.upper(), value)
+    with pytest.raises(ValidationError) as error:
+        model(_env_file=None)
+    assert error.value.errors()[0]["loc"] == (field,)
+
+
+@pytest.mark.parametrize("model", [BackendSettings, WorkerSettings])
+@pytest.mark.parametrize("stale", [9, 10])
+def test_heartbeat_must_arrive_before_stale_threshold(model, stale):
+    with pytest.raises(ValidationError, match="must be less than"):
+        model(_env_file=None, job_heartbeat_stale_seconds=stale)
+
+
+def test_job_configuration_is_scoped_to_each_service(monkeypatch):
+    monkeypatch.setenv("WORKER_POLL_INTERVAL_SECONDS", "0")
+    assert not hasattr(BackendSettings(_env_file=None), "worker_poll_interval_seconds")
+    monkeypatch.setenv("WORKER_POLL_INTERVAL_SECONDS", "3")
+    monkeypatch.setenv("JOB_RECOVERY_INTERVAL_SECONDS", "0")
+    monkeypatch.delenv("JWT_SECRET_KEY")
+    worker = get_worker_settings()
+    assert worker.worker_poll_interval_seconds == 3
+    assert worker.sqlalchemy_url.database == "test_db"
+    assert not hasattr(worker, "jwt_secret_key")
+    assert not hasattr(worker, "job_recovery_interval_seconds")
+    monkeypatch.setenv("JOB_HEARTBEAT_STALE_SECONDS", "0")
+    monkeypatch.setenv("TEST_DATABASE_URL", VALID_URL)
+    assert Settings(_env_file=None).sqlalchemy_url.database == "test_db"
+    assert IntegrationSettings(_env_file=None).sqlalchemy_url.database == "test_db"
