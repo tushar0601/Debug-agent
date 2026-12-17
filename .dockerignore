@@ -1,37 +1,18 @@
-# Local secrets must never enter an image build context.
-.env
-.env.*
-**/.env
-**/.env.*
-!.env.example
-!**/.env.example
-**/*.pem
-**/*.key
-
-# Version control, local environments, and generated files
-.git
-.venv
-venv
-**/.venv
-**/venv
-**/__pycache__
-**/*.py[cod]
-**/*.egg-info
-**/.pytest_cache
-**/.mypy_cache
-**/.ruff_cache
-**/.coverage
-**/.coverage.*
-**/htmlcov
-**/coverage.xml
-**/build
-**/dist
-.idea
-.vscode
-**/.DS_Store
-**/Thumbs.db
-**/*.log
-
-# Evaluation data and temporary job repositories are not image contents.
-evaluations
-workspaces
+# Only allow required build inputs, excluding secrets, tests, docs and job data.
+**
+!worker/Dockerfile
+!worker/requirements.txt
+!worker/__init__.py
+!worker/main.py
+!worker/watchdog.py
+!worker/jobs/*.py
+!worker/sandbox/*.py
+!shared/*.py
+!shared/models/*.py
+!shared/repositories/*.py
+!backend/requirements.txt
+!backend/__init__.py
+!backend/main.py
+!backend/app/**/*.py
+!sandbox/Dockerfile
+!sandbox/requirements.txt

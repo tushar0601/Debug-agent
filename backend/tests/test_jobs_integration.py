@@ -1,5 +1,6 @@
 """Real PostgreSQL authorization, quota and concurrent submission checks."""
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
@@ -278,3 +279,40 @@ def test_patch_download_and_job_results(client, user_factory):
     assert denied.content == missing.content and "content-disposition" not in denied.headers
     authenticate(client, admin)
     assert client.get(path + "/patch").content == patch.encode()
+
+
+@pytest.mark.docker_integration
+@pytest.mark.skipif(os.getenv("RUN_DOCKER_TESTS") != "1", reason="requires local Docker images")
+def test_download_generated_calculator_patch(client, user_factory):
+    """Opt in to both Docker and the isolated Neon branch. Roll back all rows."""
+    from uuid import UUID
+
+    from worker.tests.patch_demo import run_demo
+
+    app.state.session_factory = user_factory
+    with user_factory.begin() as session:
+        owner = UserRepository(session).create(username="fixture", password_hash="unused", daily_job_limit=1)
+    authenticate(client, owner)
+    response = client.post(URL, json=dict(repository_url="https://github.com/example/calculator",
+                                          branch="main", issue_description="Predefined calculator demonstration"))
+    assert response.status_code == 201
+    job_id = UUID(response.json()["id"])
+    sha = run_demo("baseline", job_id)
+    commit = sha.decode("ascii")
+    with user_factory.begin() as session:
+        jobs = JobRepository(session)
+        assert jobs.claim_next("fixture") == job_id
+        assert jobs.record_commit(job_id, "fixture", commit)
+    generated = run_demo("generate", job_id, sha)
+    patch = generated.decode("utf-8")
+    with user_factory.begin() as session:
+        jobs = JobRepository(session)
+        assert not jobs.record_patch(job_id, "stale", commit, patch)
+        assert not jobs.record_patch(job_id, "fixture", "0" * 40, patch)
+        assert jobs.record_patch(job_id, "fixture", commit, patch)
+        assert not jobs.record_patch(job_id, "fixture", commit, "replacement")
+        assert jobs.finish(job_id, "fixture", summary="Predefined calculator edit", error=None) == JobStatus.COMPLETED
+    downloaded = client.get(f"{URL}/{job_id}/patch")
+    assert downloaded.status_code == 200
+    assert downloaded.content == generated
+    assert run_demo("apply", job_id, downloaded.content) == sha

@@ -2,14 +2,11 @@
 
 An invite-only application for investigating and fixing bugs in reviewed GitHub
 repositories. FastAPI handles cookie authentication, user management and job
-APIs. A standalone worker consumes a PostgreSQL queue and records simulated
-progress. The backend recovers abandoned jobs.
-
-**In Phase 3, COMPLETED means the simulation finished.** No repository
-was fetched, no code or tests were run against the submitted repository and
-no AI service was called. Patch downloads use test fixtures only. Repository
-allowlisting, cloning, sandbox execution, real fixes and a frontend remain
-future work.
+APIs. A single worker polls PostgreSQL. Simulation is the default. Explicit
+sandbox mode prepares pinned repositories and runs their tests in disposable
+containers. See [Phase 4G](#phase-4g---worker-integration-and-recovery) for
+the opt-in settings, recovery process and controlled calculator demo.
+No AI service is called.
 
 For the complete test workflow see [Phase 3H acceptance](#phase-3h-acceptance).
 For a manual demo follow local setup, then [submit through Swagger](#phase-3b---submit-and-inspect-jobs)
@@ -120,6 +117,386 @@ The application validates configuration at startup and does not automatically
 run migrations or create tables. Alembic owns schema changes. Normal runtime
 uses the configured connection; migration operations derive the direct endpoint
 for pooled `.neon.tech` URLs in memory without editing `.env`.
+
+## Phase 4G - Worker integration and recovery
+
+Set the same `JOB_EXECUTION_MODE` for the backend and worker in the root
+`.env`. The default `simulation` keeps the Phase 3 behavior. Empty the queue
+before changing modes because the setting applies when a job is claimed.
+
+- `sandbox` requires a reviewed entry in `ALLOWED_REPOSITORIES` for every job.
+  An empty list rejects all sandbox submissions before quota consumption.
+  The worker rechecks the repository, branch and actual SHA. Failures never
+  fall back to simulation. Keep simulation enabled for normal development
+  until hard workspace quotas and a real benchmark have been verified.
+- Ordinary pinned repositories run Pytest. Passing tests need no patch.
+  Unexpected file changes or failing tests fail the job. The only demo edit
+  targets the local calculator layout with `calculator.py`, `test_math.py`
+  and `demo_edit.py`. The worker checks the calculator and test contents in
+  the sandbox and applies its own fixed edit. It never runs the supplied
+  edit script in the job pipeline. This demonstration is independent of AI.
+- The worker records progress, the latest bounded test counts and any verified
+  patch. It checks cancellation and ownership during sandbox work, and limits
+  Git and commands by the claim-time deadline. Raw command logs stay private.
+  A command timeout fails that operation. Exhausting the job budget results in
+  TIMED_OUT. Cancellation takes precedence during guarded finalization.
+
+### Recovery ownership
+
+Compose runs one API, one worker and one independent watchdog. Only the
+worker and watchdog get Docker and workspace access. The API scheduler runs
+only in standalone simulation. Start the complete Compose stack together.
+Stop other processes consuming the same database first.
+
+```powershell
+docker compose config --quiet
+docker compose build worker backend
+docker build -f sandbox/Dockerfile -t debugagent-sandbox:v1 .
+docker compose up -d
+docker compose ps
+docker compose logs --tail 50 worker watchdog
+```
+
+Every `JOB_RECOVERY_INTERVAL_SECONDS` (30 by default), the watchdog marks
+stale running jobs FAILED using the existing database guard. It commits
+that decision before contacting Docker. It also scans already-terminal jobs
+with leftover resources. It matches the canonical job UUID, container labels,
+name, workspace mount and stored container ID when present. This covers a
+crash between Docker creation and database persistence. Mismatches, unknown
+database rows and active jobs do not authorize deletion. Failed cleanup is
+rechecked on later scans. Jobs are never automatically retried. Keep the
+watchdog running during worker restarts. If the whole stack stops, the next
+startup reconciles leftovers.
+
+### Controlled queue test
+
+Use the built images and an isolated empty Neon test branch at revision
+0001. Stop other test consumers. This opt-in test authenticates through the
+API, claims a real job, substitutes a local Git transport for a deterministic
+fixture, runs the real sandbox pipeline and applies the downloaded patch to
+a clean checkout. It then leaves a disposable sibling behind without a stored
+container ID, ages the heartbeat and runs the watchdog twice. The trusted
+test worker and watchdog receive the test URL via stdin. The sandbox never
+receives credentials. The fixture removes its rows.
+
+```powershell
+$env:RUN_DOCKER_TESTS = "1"
+try {
+    pytest backend/tests/test_recovery_integration.py::test_sandbox_queue_and_abandoned_container --run-db-tests -q -W error
+    pytest worker/tests/test_worker_integration.py::test_sandbox_fences_cancellation_timeout_and_failed_preparation --run-db-tests -q -W error
+} finally { Remove-Item Env:RUN_DOCKER_TESTS }
+docker ps -a --filter label=debugagent.sandbox=true
+Get-ChildItem ./workspaces -Force
+```
+
+## Phase 4F - Verified Git patches
+
+The worker generates a patch **after the sandbox is removed** and before
+the job workspace is deleted. Sandbox mode uses this flow during execution.
+
+- `generate_patch` compares regular files with the original commit in
+  `baseline.git`. The worker supplies exact approved source paths. An empty
+  set permits no edits. Test files, hidden metadata, links, special entries,
+  permission changes on existing files and unapproved changes fail validation.
+- A temporary index and object directory live outside the writable checkout.
+  Git receives raw data without filters. Hooks, text conversion and external
+  diff helpers are disabled. New, modified and deleted files can share a patch.
+- The worker applies the generated bytes to a fresh index at the same commit
+  and compares tree IDs before returning a patch. No change returns `None`.
+  The complete patch must fit `MAX_PATCH_SIZE_BYTES` (default 1 MiB) and be
+  representable as UTF-8 text. Oversized patches are rejected in full.
+- `JobRepository.record_patch` writes `debug_jobs.final_patch` once for the
+  current owner of a running, uncancelled job at the matching commit. Download
+  through the authenticated `GET /api/v1/jobs/{id}/patch` route.
+
+### Reproduce the predefined calculator demonstration
+
+The tests build a disposable local Git repository. Only the fixture redirects
+the clone to local Git. Pytest first observes the failing addition test. A
+predefined edit changes subtraction to addition inside the sandbox, then
+Pytest runs again. No AI calls, remote changes or public GitHub access occur.
+The Docker tests also cover a multi-file patch, rejection cases and integrity
+of the original bare repository. Start Docker Desktop with Linux containers,
+activate the virtual environment and run from the repository root.
+
+```powershell
+docker compose build worker
+docker build -f sandbox/Dockerfile -t debugagent-sandbox:v1 .
+pytest worker/tests/test_repository.py -q -W error
+$env:RUN_DOCKER_TESTS = "1"
+try { pytest worker/tests/test_docker.py -k patch -q -W error }
+finally { Remove-Item Env:RUN_DOCKER_TESTS }
+```
+
+To include persistence and download, use an isolated, empty Neon test branch
+at revision 0001 in `TEST_DATABASE_URL`. Stop other processes using that
+branch. This test uses FastAPI TestClient with an authenticated owner, saves
+the verified patch in PostgreSQL, downloads it, compares bytes, then runs
+`git apply --check` and `git apply` against a clean copy at the original SHA.
+The test rolls back its rows. No demo job remains in Swagger.
+
+```powershell
+$env:RUN_DOCKER_TESTS = "1"
+try {
+    pytest backend/tests/test_jobs_integration.py::test_download_generated_calculator_patch --run-db-tests -q -W error
+} finally {
+    Remove-Item Env:RUN_DOCKER_TESTS
+}
+```
+
+## Phase 4E - Restricted Python and Pytest execution
+
+Only use reviewed, pinned repositories. The internal worker interface offers
+`active.run_python("scripts/check.py")` for a literal relative script path and
+`active.run_pytest()` for the test suite. There is no shell, user-supplied
+flag list or command endpoint. No packages are installed at runtime. A
+missing module reported in captured output gets a short diagnostic. Treat
+all captured bytes as untrusted and keep raw logs out of API responses.
+
+The worker transfers the exported files to UID/GID 10001 and leaves the
+bare Git baseline outside the mount. A probe verifies write access in the
+container before any tests. The default runtime settings are:
+
+| Control | Default |
+| --- | --- |
+| CPU, RAM and processes | 1 core, 512 MiB, no extra swap, 64 PIDs |
+| Storage | Read-only root, job-only writable bind, 64 MiB noexec tmpfs at `/tmp` |
+| Network and privileges | None beyond loopback, all capabilities dropped, no new privileges |
+| Output | Combined 65,536 bytes across separate stdout and stderr streams |
+| Command budget | 30 seconds or the remaining job deadline, whichever is shorter |
+
+Pass the original claim-time `Deadline` to `sandbox(..., deadline=deadline)`
+during worker integration. Each result carries an exit code (possibly absent
+after forced termination), stdout, stderr, duration, timeout and truncation
+flags, and an optional diagnostic. Excess output is drained and discarded.
+On timeout the worker kills the entire container, verifies termination and
+retires that sandbox. It also rejects leftover background processes after a
+command exits. Normal cleanup removes the container before its workspace.
+
+The 250 MB workspace budget is separate from RAM. A file-size ulimit bounds
+individual files. The worker checks aggregate logical and allocated sizes
+before, during and after execution, including the protected baseline.
+An overflow or unsupported entry stops the sandbox. Sampling can miss brief
+spikes and unlinked open files. The Windows 9p bind has no verified hard
+aggregate quota. Provision quota-backed storage before enabling live jobs.
+Containers share the Docker host's Linux kernel, so a kernel or runtime
+vulnerability could bypass isolation. Keep the repository review gate.
+
+With the Phase 4B images present, verify the controlled fixtures in PowerShell.
+
+```powershell
+docker compose build worker
+pytest worker/tests/test_docker_manager.py -q -W error
+$env:RUN_DOCKER_TESTS = "1"
+try { pytest worker/tests/test_docker.py -q -W error }
+finally { Remove-Item Env:RUN_DOCKER_TESTS }
+docker ps -a --filter label=debugagent.sandbox=true
+Get-ChildItem ./workspaces -Force
+```
+
+## Phase 4D - Temporary sibling containers
+
+The worker's `sandbox(...)` context runs inside the lifetime of a prepared
+workspace. The Docker lifecycle tests use synthetic settings and temporary
+fixtures. Sandbox mode runs the same manager for pinned, reviewed jobs.
+
+1. Ping the daemon, look up the local sandbox image and use its immutable ID.
+2. Inspect the worker bind source and append the job UUID and `repository`.
+   On Windows this preserves the drive letter. Never use a path from a request.
+3. Create a sibling named `debugagent-sandbox-<job UUID>`. The only bind is
+   the job repository at `/workspace`. The trusted worker retains the socket.
+4. Save the ID once, before starting, for the owner of a prepared RUNNING job
+   with no cancellation request. The transaction ends before the Docker start.
+5. Inspect status and mounts. A fixed isolated Python probe checks a temporary
+   random marker, non-root identity and absence of sensitive settings. The
+   worker streams stdout and stderr under one byte cap and checks the exit code.
+6. Stop and remove the container in a finally block before workspace removal.
+   A lost create response triggers lookup by name with job and attempt label
+   checks. The stored ID is historical after cleanup. If Docker cannot confirm
+   removal, the worker retains the workspace for later trusted recovery.
+
+The following CLI operations correspond to the Docker SDK calls. They are
+illustrative. The integration test below runs the whole sequence with a fresh
+fixture, real mount checks and cleanup. Do not mount the whole workspace root.
+
+| Docker CLI | Python Docker SDK |
+| --- | --- |
+| `docker version` | `client.ping()` to check connectivity |
+| `docker image inspect debugagent-sandbox:v1` | `client.images.get(...)` |
+| `docker create --name <name> --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=bind,src=<job-repository>,dst=/workspace <image-id>` | `client.containers.create(...)` with labels and mount |
+| `docker start <id>` | `container.start()` |
+| `docker inspect <id>` | `container.reload()` and inspect attributes |
+| `docker exec <id> python -I -B -S -c "<fixed probe>"` | `exec_create`, streaming `exec_start`, then `exec_inspect` |
+| `docker stop -t 2 <id>` | `container.stop(timeout=2)` |
+| `docker rm -fv <id>` | `container.remove(force=True, v=True)` |
+
+Run in PowerShell with the virtual environment activated and Phase 4B images built.
+
+```powershell
+python -m pip install -r worker/requirements.txt
+docker compose build worker
+pytest worker/tests/test_docker_manager.py -q -W error
+$env:RUN_DOCKER_TESTS = "1"
+try { pytest worker/tests/test_docker.py -q -W error }
+finally { Remove-Item Env:RUN_DOCKER_TESTS }
+docker ps -a --filter label=debugagent.sandbox=true
+Get-ChildItem ./workspaces -Force
+```
+
+Run the separate database test only on an empty, migrated Neon test branch
+with other test processes stopped. Use
+`pytest worker/tests/test_worker_integration.py::test_container_requires_owned_prepared_running_job --run-db-tests -q -W error`.
+
+The Docker client timeout covers API communication. The worker separately
+enforces command timeouts. See Phase 4G for independent crash cleanup.
+
+## Phase 4C - Reviewed repository preparation
+
+The Linux worker can prepare a pinned repository. Leave `ALLOWED_REPOSITORIES=[]` until a public
+benchmark and commit have been reviewed. The Docker test uses a temporary
+calculator repository with local Git transport and networking disabled.
+
+For a claimed job, `prepare_repository` checks ownership before reading the
+URL and branch, then releases the transaction. It checks the allowlist,
+clones a single branch into a bare Git repository and verifies the actual
+commit. Raw Git blobs are exported without checkout filters. Hooks, interactive
+credentials, redirects, submodules and symlinks are disabled or rejected.
+A guarded transaction saves the SHA once before the workspace is yielded.
+No source is stored in PostgreSQL. Stop all writers before context exit,
+which removes the job directory.
+
+| View | Path |
+| --- | --- |
+| Host | `./workspaces/<job UUID>/` |
+| Worker | `/tmp/debugagent/<job UUID>/` by default |
+| Protected Git data | `<job UUID>/baseline.git/` |
+| Sandbox | Mount only `<job UUID>/repository/` at `/workspace` |
+
+Use the daemon's bind source from the worker's mount metadata for a future
+sibling mount. It differs from the worker path on Docker Desktop.
+
+The initial 50 MB repository budget counts Git data plus expanded files.
+The 250 MB job budget includes temporary batch files. Both use decimal MB.
+Depth one limits history only. The worker monitors logical file sizes while
+Git runs, checks expanded sizes before export and stops the Git process group
+on timeout or detected overflow. The 60-second clone budget is capped by the
+remaining job deadline. Sampling allows transient overshoot and excludes
+filesystem overhead. The Windows Docker Desktop 9p bind has no verified
+per-job quota. Verify hard disk limits before enabling real sandbox jobs.
+
+With the Phase 4B images present, run the following from the repository root.
+
+```powershell
+docker compose build worker
+pytest worker/tests/test_repository.py -q -W error
+$env:RUN_DOCKER_TESTS = "1"
+try { pytest worker/tests/test_docker.py -q -W error }
+finally { Remove-Item Env:RUN_DOCKER_TESTS }
+```
+
+On a separate empty Neon test branch at revision 0001 only, run
+`pytest worker/tests/test_worker_integration.py::test_record_commit_is_owned_immutable_and_cancel_safe --run-db-tests -q -W error`.
+
+## Phase 4B - Local Docker images and Compose
+
+Use Docker Desktop with Linux containers. The API and worker share the
+existing Neon PostgreSQL branch at revision 0001. Configure the root
+`.env` first. Keep it outside images. Use `docker compose config --quiet`
+because unfiltered configuration output can contain credentials.
+
+From PowerShell in the repository root, build the API and worker from the
+independent targets in `worker/Dockerfile`, then build the reusable sandbox.
+
+```powershell
+docker compose config --quiet
+docker compose build backend worker
+docker build -f sandbox/Dockerfile -t debugagent-sandbox:v1 .
+```
+
+For POSIX shells, `sh scripts/build_sandbox.sh` performs the sandbox build.
+The script reads the exported `SANDBOX_IMAGE` or uses the default tag. If
+overriding the tag in .env, build that same tag explicitly. The following
+checks use the default tag and synthetic settings. They never start the
+queue consumer or access Neon.
+
+```powershell
+$env:RUN_DOCKER_TESTS = "1"
+try { pytest worker/tests/test_docker.py -q -W error }
+finally { Remove-Item Env:RUN_DOCKER_TESTS }
+```
+
+These tests run trusted local images. The worker calls the Docker API via
+`docker.from_env().ping()` and looks up the sandbox image. The worker and watchdog
+mount `/var/run/docker.sock`. Socket access grants powerful daemon control
+even with a read-only mount. Never add it to the API or sandbox. Rebuild
+images after source changes. The build context uses an allowlist in
+`.dockerignore` that must include any new runtime packages.
+
+**Starting the services consumes pending jobs and enables stale-job recovery.**
+Stop other API, worker and recovery processes using the same branch first.
+There is no permanent sandbox service.
+
+```powershell
+docker compose up -d
+docker compose ps
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/health/db
+docker compose logs --tail 30 worker watchdog
+docker compose down
+```
+
+Only the API publishes a port, on loopback. The worker sees the ignored
+host directory `./workspaces` at `WORKSPACE_ROOT` (default `/tmp/debugagent`).
+Phase 4D verified the daemon source mapping and job-only bind on Docker
+Desktop. The image runs as a non-root user. The manager disables networking
+and makes the root filesystem read-only. See Phase 4E for runtime limits.
+
+## Phase 4A - Repository and sandbox configuration
+
+The API and worker read `ALLOWED_REPOSITORIES` from the root `.env` or process
+environment. Keep `ALLOWED_REPOSITORIES=[]` until a repository is reviewed.
+An empty list approves no checkout. Simulation still accepts syntactically
+valid submissions. These settings do not enable cloning or Docker execution.
+
+The following example uses a fictional repository and placeholder SHA.
+
+```dotenv
+ALLOWED_REPOSITORIES='[{"repository_url":"https://github.com/example/demo","branch":"main","commit_sha":"0123456789abcdef0123456789abcdef01234567"}]'
+```
+
+Use one full 40-digit hexadecimal commit per repository and branch. GitHub
+repository matching ignores case, a trailing slash and one optional `.git`
+suffix. Branches are case-sensitive. A changed branch tip requires review
+before updating the pin. The future worker must compare the actual checkout
+with the approved SHA before running code.
+
+Worker defaults are listed in [.env.example](.env.example). No changes to
+an existing root `.env` are required for simulation.
+
+| Worker setting | Default | Intended use |
+| --- | --- | --- |
+| `SANDBOX_IMAGE` | `debugagent-sandbox:v1` | Reusable image |
+| `WORKSPACE_ROOT` | `/tmp/debugagent` | Linux parent directory for per-job workspaces |
+| `SANDBOX_MEMORY_LIMIT_MB` | 512 | Container RAM |
+| `SANDBOX_CPU_LIMIT` | 1.0 | CPU cores, including fractional values |
+| `SANDBOX_PIDS_LIMIT` | 64 | Processes and threads |
+| `SANDBOX_TMPFS_LIMIT_MB` | 64 | Temporary memory-backed filesystem |
+| `MAX_REPOSITORY_SIZE_MB` | 50 | Repository preparation limit |
+| `MAX_WORKSPACE_SIZE_MB` | 250 | Per-job storage budget including baseline |
+| `REPOSITORY_CLONE_TIMEOUT_SECONDS` | 60 | Clone budget |
+| `SANDBOX_COMMAND_TIMEOUT_SECONDS` | 30 | Individual command budget |
+| `MAX_COMMAND_OUTPUT_BYTES` | 65536 | Combined stdout and stderr capture |
+| `MAX_PATCH_SIZE_BYTES` | 1048576 | Maximum complete patch |
+
+All limits must be positive. The repository must fit in the workspace.
+The existing `JOB_TIMEOUT_SECONDS=300` covers preparation and execution.
+Each operation will be capped by the remaining job time.
+
+Workspace validation checks Linux path syntax even on Windows. Before real
+execution, verify the dedicated directory's visibility to the Docker daemon,
+mount permissions, symlink safety and storage quotas. No filesystem or
+Docker resources are created during configuration validation.
+
+Run `pytest backend/tests/test_config.py -q -W error` to check the settings.
 
 ## Phase 3A - Job configuration
 

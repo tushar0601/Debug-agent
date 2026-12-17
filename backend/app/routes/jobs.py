@@ -26,6 +26,11 @@ OwnerFilter = Annotated[UUID | None, Depends(owner_filter)]
 @router.post("", status_code=201)
 def create_job(body: CreateJob, user: CurrentUser, repository: Repository,
                settings: Annotated[BackendSettings, Depends(get_auth_settings)]) -> JobDetail:
+    if settings.job_execution_mode == "sandbox":
+        try:
+            settings.require_reviewed_commit(body.repository_url, body.branch)
+        except ValueError:
+            raise HTTPException(422, "Repository or branch is not approved") from None
     if len(body.issue_description) > settings.max_issue_description_length:
         raise HTTPException(422, "Invalid request")
     try:

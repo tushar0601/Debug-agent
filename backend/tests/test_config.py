@@ -1,5 +1,7 @@
 """Configuration validation, secret handling, and startup behavior."""
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -149,6 +151,15 @@ def test_backend_environment_overrides_dotenv(tmp_path, monkeypatch):
 
 
 JOB_DEFAULTS = {
+    "sandbox_memory_limit_mb": (WorkerSettings, 512),
+    "sandbox_pids_limit": (WorkerSettings, 64),
+    "sandbox_tmpfs_limit_mb": (WorkerSettings, 64),
+    "max_repository_size_mb": (WorkerSettings, 50),
+    "max_workspace_size_mb": (WorkerSettings, 250),
+    "repository_clone_timeout_seconds": (WorkerSettings, 60),
+    "sandbox_command_timeout_seconds": (WorkerSettings, 30),
+    "max_command_output_bytes": (WorkerSettings, 65536),
+    "max_patch_size_bytes": (WorkerSettings, 1048576),
     "worker_poll_interval_seconds": (WorkerSettings, 2),
     "job_timeout_seconds": (WorkerSettings, 300),
     "worker_heartbeat_interval_seconds": (WorkerSettings, 10),
@@ -203,3 +214,96 @@ def test_job_configuration_is_scoped_to_each_service(monkeypatch):
     monkeypatch.setenv("TEST_DATABASE_URL", VALID_URL)
     assert Settings(_env_file=None).sqlalchemy_url.database == "test_db"
     assert IntegrationSettings(_env_file=None).sqlalchemy_url.database == "test_db"
+
+
+REVIEW = {"repository_url": "https://github.com/Example/Demo.git/",
+          "branch": "release/v1", "commit_sha": "AB" * 20}
+
+
+def test_worker_sandbox_settings(monkeypatch):
+    for name in ("SANDBOX_CPU_LIMIT", "SANDBOX_IMAGE", "WORKSPACE_ROOT", "JWT_SECRET_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    worker = WorkerSettings(_env_file=None)
+    assert worker.sandbox_cpu_limit == 1.0
+    assert worker.sandbox_image == "debugagent-sandbox:v1"
+    assert worker.workspace_root == "/tmp/debugagent"
+    monkeypatch.setenv("SANDBOX_CPU_LIMIT", "0.5")
+    monkeypatch.setenv("SANDBOX_IMAGE", "example:v2")
+    monkeypatch.setenv("WORKSPACE_ROOT", "/srv/jobs/")
+    worker = WorkerSettings(_env_file=None, job_timeout_seconds=5)
+    assert worker.sandbox_cpu_limit == 0.5
+    assert worker.sandbox_image == "example:v2"
+    assert worker.workspace_root == "/srv/jobs"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "NaN", "inf", "-inf", "invalid"])
+def test_invalid_cpu_limit_is_worker_only(value, monkeypatch):
+    monkeypatch.setenv("SANDBOX_CPU_LIMIT", value)
+    assert not hasattr(BackendSettings(_env_file=None), "sandbox_cpu_limit")
+    with pytest.raises(ValidationError):
+        WorkerSettings(_env_file=None)
+
+
+@pytest.mark.parametrize("path", ["", "/", "/.", "//server/jobs", "jobs", "../tmp", "/tmp/../etc",
+                                  "/tmp/\x00jobs", "/tmp\\jobs", "C:\\jobs"])
+def test_invalid_workspace(path):
+    with pytest.raises(ValidationError, match="WORKSPACE_ROOT"):
+        WorkerSettings(_env_file=None, workspace_root=path)
+
+
+@pytest.mark.parametrize("values", [{"sandbox_image": ""}, {"sandbox_image": "  "},
+                                    {"max_repository_size_mb": 51, "max_workspace_size_mb": 50}])
+def test_invalid_sandbox_configuration(values):
+    with pytest.raises(ValidationError):
+        WorkerSettings(_env_file=None, **values)
+
+
+@pytest.mark.parametrize("model", [BackendSettings, WorkerSettings])
+def test_review_policy(model, monkeypatch, tmp_path):
+    monkeypatch.delenv("ALLOWED_REPOSITORIES", raising=False)
+    url = "https://github.com/example/demo"
+    with pytest.raises(ValueError, match="not approved"):
+        model(_env_file=None).require_reviewed_commit(url, REVIEW["branch"])
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"ALLOWED_REPOSITORIES='{json.dumps([REVIEW])}'\n", encoding="utf-8")
+    settings = model(_env_file=env_file)
+    assert settings.require_reviewed_commit(url, "release/v1") == "ab" * 20
+    with pytest.raises(ValueError, match="not approved"):
+        settings.require_reviewed_commit(url, "Release/v1")
+    with pytest.raises(ValueError, match="not approved"):
+        settings.require_reviewed_commit(url + "-other", "release/v1")
+    monkeypatch.setenv("ALLOWED_REPOSITORIES", "[]")
+    assert model(_env_file=env_file).allowed_repositories == []
+
+
+@pytest.mark.parametrize("override", [
+    {"repository_url": "https://github.com/example/*"},
+    {"repository_url": "https://github.com.example.org/example/demo"},
+    {"repository_url": "https://secret@github.com/example/demo"},
+    {"repository_url": "file:///tmp/demo"},
+    {"repository_url": "https://github.com/example/demo.git.git"},
+    {"branch": "main*"}, {"branch": "../bad"}, {"branch": "HEAD"},
+    {"commit_sha": "abc123"}, {"commit_sha": "x" * 40}, {"unexpected": True},
+])
+def test_invalid_review(override, monkeypatch):
+    monkeypatch.setenv("ALLOWED_REPOSITORIES", json.dumps([REVIEW | override]))
+    with pytest.raises(ValidationError) as error:
+        WorkerSettings(_env_file=None)
+    assert "secret@" not in str(error.value)
+
+
+def test_duplicate_reviews_are_ambiguous():
+    other = REVIEW | {"repository_url": "https://github.com/example/demo", "commit_sha": "c" * 40}
+    with pytest.raises(ValidationError, match="one commit"):
+        BackendSettings(_env_file=None, allowed_repositories=[REVIEW, other])
+
+
+@pytest.mark.parametrize("model", [BackendSettings, WorkerSettings])
+def test_execution_mode_is_explicit(monkeypatch, model):
+    monkeypatch.delenv("JOB_EXECUTION_MODE")
+    assert model(_env_file=None).job_execution_mode == "simulation"
+    monkeypatch.setenv("JOB_EXECUTION_MODE", "sandbox")
+    assert model(_env_file=None).job_execution_mode == "sandbox"
+    monkeypatch.setenv("JOB_EXECUTION_MODE", "auto")
+    with pytest.raises(ValidationError):
+        model(_env_file=None)

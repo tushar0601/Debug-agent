@@ -28,7 +28,7 @@ BODY = {"repository_url": "https://github.com/example/demo", "issue_description"
 
 @contextmanager
 def worker(settings):
-    env = dict(os.environ, DATABASE_URL=settings.database_url.get_secret_value(),
+    env = dict(os.environ, JOB_EXECUTION_MODE="simulation", DATABASE_URL=settings.database_url.get_secret_value(),
                WORKER_POLL_INTERVAL_SECONDS="1", JOB_TIMEOUT_SECONDS="60",
                WORKER_HEARTBEAT_INTERVAL_SECONDS="1", JOB_HEARTBEAT_STALE_SECONDS="5")
     with subprocess.Popen([sys.executable, "-m", "worker.main"], cwd=ROOT_DIR, env=env,
@@ -55,7 +55,7 @@ def wait_for(factory, job_id, condition, process=None):
 
 
 @pytest.fixture
-def live_api(monkeypatch):
+def live_api(monkeypatch, request):
     target = get_test_database_settings()
     settings = BackendSettings(
         database_url=target.database_url, _env_file=None,
@@ -63,6 +63,8 @@ def live_api(monkeypatch):
         allowed_origins=[ORIGIN], worker_heartbeat_interval_seconds=1,
         job_heartbeat_stale_seconds=5, job_recovery_interval_seconds=1,
     )
+    if request.node.get_closest_marker("docker_integration"):
+        settings.job_execution_mode = "sandbox"
     monkeypatch.setattr("backend.main.get_backend_settings", lambda: settings)
     engine = create_database_engine(target, direct=True)
     factory = create_session_factory(engine)
@@ -183,3 +185,54 @@ def test_authenticated_job_lifecycle(live_api):
     assert client.post("/api/v1/auth/logout").status_code == 204
     assert client.get(path).status_code == 401
     assert client.get(f"{path}/steps").status_code == 401
+
+
+@pytest.mark.docker_integration
+@pytest.mark.skipif(os.getenv("RUN_DOCKER_TESTS") != "1", reason="requires local Docker images")
+def test_sandbox_queue_and_abandoned_container(live_api):
+    from shared.config import ReviewedRepository
+    from worker.tests.patch_demo import run_demo
+
+    client, settings, factory = live_api
+    assert app.state.recovery_scheduler is None
+    body = BODY | {"repository_url": "https://github.com/example/calculator"}
+    assert client.post(JOBS, json=body).status_code == 422
+    sha = run_demo("baseline", uuid4())
+    settings.allowed_repositories = [ReviewedRepository(
+        repository_url=body["repository_url"], branch="main", commit_sha=sha.decode())]
+    created = client.post(JOBS, json=body)
+    assert created.status_code == 201
+    job_id = UUID(created.json()["id"])
+    target = settings.database_url.get_secret_value().encode()
+    assert run_demo("queue", job_id, target) == b"done"
+    path = f"{JOBS}/{job_id}"
+    result = client.get(path).json()
+    assert result["status"] == "COMPLETED", (result["error_message"],
+        [(s["tool_name"], s["status"]) for s in client.get(path + "/steps").json()])
+    assert result["test_results"]["passed"] == 1
+    assert result["commit_sha"] == sha.decode()
+    assert [s["tool_name"] for s in client.get(path + "/steps").json()] == [
+        "clone_repository", "prepare_repository", "create_sandbox", "run_tests",
+        "demo_edit", "verify_tests", "generate_patch", "cleanup"]
+    download = client.get(path + "/patch")
+    assert download.status_code == 200 and run_demo("apply", job_id, download.content) == sha
+
+    second = client.post(JOBS, json=body)
+    assert second.status_code == 201
+    crashed = UUID(second.json()["id"])
+    with factory.begin() as session:
+        assert JobRepository(session).claim_next("crashed") == crashed
+    try:
+        run_demo("orphan", crashed)
+        assert (ROOT_DIR / "workspaces" / str(crashed)).is_dir()
+    finally:
+        with factory.begin() as session:
+            session.execute(text("UPDATE debug_jobs SET heartbeat_at = now() - interval '10 minutes' "
+                                 "WHERE id = :job"), {"job": crashed})
+        assert run_demo("recover", crashed, target) == b"done"
+    with factory.begin() as session:
+        job = session.get(DebugJob, crashed)
+        assert job.status == JobStatus.FAILED and job.container_id is None
+        assert not JobRepository(session).record_commit(crashed, "crashed", "f" * 40)
+        assert JobRepository(session).claim_next("retry") is None
+    assert client.get(path + "/patch").content == download.content

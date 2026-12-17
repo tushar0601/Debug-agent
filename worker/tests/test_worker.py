@@ -192,3 +192,85 @@ def test_heartbeat_continues_while_executor_is_blocked(monkeypatch):
     assert owners[:2] == [(job_id, "probe"), (job_id, "probe")]
     steps.append_if_owned.assert_called_once()
     repo.finish.assert_called_once_with(job_id, "probe", summary=consumer.SUCCESS, error=None, timed_out=False)
+
+
+@pytest.mark.parametrize("failure, message", [
+    (executor.PreparationError("Repository or branch is not approved"), "not approved"),
+    (executor.PreparationError("Repository preparation timed out"), "timed out"),
+    (executor.PreparationError("Unable to retrieve the repository or branch"), "retrieve"),
+    (executor.WorkspaceError("Repository size limit exceeded"), "size limit"),
+    (executor.SandboxError("Docker daemon unavailable"), "daemon unavailable"),
+    (executor.SandboxError("Sandbox image unavailable"), "image unavailable"),
+    (executor.PatchError("private path"), "verified patch"),
+    (RuntimeError("private path"), "execution failed"),
+])
+def test_repository_failure_redaction_and_cleanup(monkeypatch, failure, message):
+    from worker.jobs.cancellation import Deadline
+
+    monkeypatch.setattr(executor, "prepare_repository", MagicMock(side_effect=failure))
+    steps = []
+    result = executor.execute_repository(MagicMock(), MagicMock(), uuid4(), "worker", Deadline(5), steps.append)
+    assert message in result.failure.value
+    assert steps[0].failed and steps[-1].name == "cleanup"
+    assert "private path" not in str(steps)
+
+
+@pytest.mark.parametrize("scenario", ["pass", "dependency", "command_timeout", "cancel", "deadline", "cleanup"])
+def test_repository_execution_stops_safely(scenario, monkeypatch):
+    from worker.jobs.cancellation import Deadline
+    from worker.sandbox.docker_manager import CommandResult
+
+    factory, job, active = MagicMock(), MagicMock(), MagicMock()
+    steps = []
+    deadline = Deadline(10)
+    repo = MagicMock()
+    monkeypatch.setattr(executor, "JobRepository", lambda session: repo)
+    prepare = MagicMock()
+    prepare.__enter__.return_value = job
+    docker = MagicMock()
+    docker.__enter__.return_value = active
+
+    def run():
+        if scenario == "deadline":
+            deadline.end = 0
+        if scenario == "cancel":
+            deadline.interrupted.set()
+        return CommandResult(0, b"2 passed in 0.10s", b"secret", False, 0.1,
+                             scenario == "command_timeout", "missing" if scenario == "dependency" else None)
+
+    def checkout(*args, on_clone, **kwargs):
+        on_clone()
+        return prepare
+
+    active.run_pytest.side_effect = run
+    if scenario == "cleanup":
+        prepare.__exit__.side_effect = executor.WorkspaceError("Workspace cleanup failed")
+    monkeypatch.setattr(executor, "prepare_repository", checkout)
+    monkeypatch.setattr(executor, "sandbox", lambda *args, **kwargs: docker)
+    patch = MagicMock(return_value=None)
+    monkeypatch.setattr(executor, "generate_patch", patch)
+    result = executor.execute_repository(factory, MagicMock(), uuid4(), "worker", deadline, steps.append)
+    prepare.__exit__.assert_called_once()
+    docker.__exit__.assert_called_once()
+    assert "secret" not in str(steps)
+    if scenario in {"pass", "cleanup"}:
+        assert repo.record_tests.call_args.args[-1]["passed"] == 2
+        assert steps[-1].name == "cleanup" and steps[-1].failed == (scenario == "cleanup")
+        assert (result.failure is None) == (scenario == "pass")
+        patch.assert_called_once()
+    else:
+        assert result.failure is not None
+        patch.assert_not_called()
+    repo.record_patch.assert_not_called()
+
+
+@pytest.mark.parametrize("state,ownership_lost", [(True, False), (None, True)])
+def test_heartbeat_interrupts_blocking_work(monkeypatch, state, ownership_lost):
+    repo = MagicMock()
+    repo.heartbeat.return_value = True
+    repo.cancellation_state.return_value = state
+    monkeypatch.setattr("worker.jobs.heartbeat.JobRepository", lambda session: repo)
+    signal = Event()
+    with heartbeat(MagicMock(), uuid4(), "worker", 0.01, interrupt=signal) as lost:
+        assert signal.wait(2)
+        assert lost.is_set() == ownership_lost

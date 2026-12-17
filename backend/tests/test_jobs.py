@@ -306,3 +306,28 @@ def test_swagger_job_operations(api):
     assert "202" in paths[URL + "/{id}/cancel"]["post"]["responses"]
     params = paths[URL + "/{id}/steps"]["get"]["parameters"]
     assert any(p["name"] == "after_step_index" and p["in"] == "query" for p in params)
+
+
+def test_sandbox_allowlist_precedes_quota(api):
+    from shared.config import ReviewedRepository
+
+    client, jobs, user = api
+    settings = app.state.settings
+    settings.job_execution_mode = "sandbox"
+    assert client.post(URL, json=BODY).status_code == 422
+    settings.allowed_repositories = [ReviewedRepository(repository_url=BODY["repository_url"],
+                                                        branch="main", commit_sha="a" * 40)]
+    assert client.post(URL, json=BODY | {"branch": "other"}).status_code == 422
+    jobs.count_submissions.assert_not_called()
+    jobs.create.return_value = job_row(user)
+    assert client.post(URL, json=BODY).status_code == 201
+
+
+def test_compose_does_not_start_an_api_scheduler(monkeypatch):
+    from backend import main
+
+    scheduler = MagicMock()
+    monkeypatch.setattr(main, "start_recovery", scheduler)
+    with TestClient(main.compose_app()) as client:
+        assert client.get("/api/v1/health").status_code == 200
+    scheduler.assert_not_called()

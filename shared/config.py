@@ -1,15 +1,55 @@
 """Validated configuration loaded from the repository root and environment."""
 
-from pathlib import Path
-from typing import Literal
+import re
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+
+GITHUB_URL = re.compile(
+    r"https://github\.com/([A-Za-z0-9](?:-?[A-Za-z0-9]){0,38})/([A-Za-z0-9_.-]{1,104})/?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def normalize_repository_url(value: str) -> str:
+    match = GITHUB_URL.fullmatch(value)
+    if not match:
+        raise ValueError("Expected a GitHub HTTPS repository URL")
+    owner, name = match.groups()
+    if name.lower().endswith(".git"):
+        name = name[:-4]
+    if name in {"", ".", ".."} or len(name) > 100 or name.lower().endswith(".git"):
+        raise ValueError("Invalid repository name")
+    return f"https://github.com/{owner}/{name}"
+
+
+def validate_branch(value: str) -> str:
+    # Support literal branch names only, never ref expressions.
+    if (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", value)
+            or value == "HEAD" or ".." in value or value.endswith(".")
+            or any(not part or part.startswith(".") or part.endswith(".lock")
+                   for part in value.split("/"))):
+        raise ValueError("Unsupported branch name")
+    return value
+
+
+RepositoryURL = Annotated[str, AfterValidator(normalize_repository_url)]
+BranchName = Annotated[str, Field(min_length=1, max_length=255), AfterValidator(validate_branch)]
+
+
+class ReviewedRepository(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    repository_url: RepositoryURL
+    branch: BranchName
+    commit_sha: str = Field(pattern=r"^[0-9a-fA-F]{40}$")
 
 
 class Settings(BaseSettings):
@@ -52,10 +92,28 @@ def get_settings() -> Settings:
 
 
 class HeartbeatSettings(Settings):
-    """Both processes must agree on how often a healthy worker checks in."""
+    """Shared job policy for the API and worker."""
 
+    job_execution_mode: Literal["simulation", "sandbox"] = "simulation"
+    allowed_repositories: list[ReviewedRepository] = Field(default_factory=list)
     worker_heartbeat_interval_seconds: int = Field(default=10, gt=0)
     job_heartbeat_stale_seconds: int = Field(default=60, gt=0)
+
+    @field_validator("allowed_repositories")
+    @classmethod
+    def validate_reviews(cls, entries: list[ReviewedRepository]) -> list[ReviewedRepository]:
+        keys = {(entry.repository_url.lower(), entry.branch) for entry in entries}
+        if len(keys) != len(entries):
+            raise ValueError("ALLOWED_REPOSITORIES requires one commit per repository and branch")
+        return entries
+
+    def require_reviewed_commit(self, repository_url: str, branch: str) -> str:
+        """Return the expected SHA to verify against the actual checkout before execution."""
+        url = normalize_repository_url(repository_url).lower()
+        for entry in self.allowed_repositories:
+            if entry.repository_url.lower() == url and entry.branch == branch:
+                return entry.commit_sha.lower()
+        raise ValueError("Repository and branch are not approved for execution")
 
     @model_validator(mode="after")
     def validate_heartbeat_window(self) -> "HeartbeatSettings":
@@ -69,6 +127,39 @@ class WorkerSettings(HeartbeatSettings):
 
     worker_poll_interval_seconds: int = Field(default=2, gt=0)
     job_timeout_seconds: int = Field(default=300, gt=0)
+    sandbox_image: str = Field(default="debugagent-sandbox:v1", pattern=r"^\S+$")
+    workspace_root: str = "/tmp/debugagent"
+    sandbox_memory_limit_mb: int = Field(default=512, gt=0)
+    sandbox_cpu_limit: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    sandbox_pids_limit: int = Field(default=64, gt=0)
+    sandbox_tmpfs_limit_mb: int = Field(default=64, gt=0)
+    max_repository_size_mb: int = Field(default=50, gt=0)
+    max_workspace_size_mb: int = Field(default=250, gt=0)
+    repository_clone_timeout_seconds: int = Field(default=60, gt=0)
+    sandbox_command_timeout_seconds: int = Field(default=30, gt=0)
+    max_command_output_bytes: int = Field(default=65536, gt=0)
+    max_patch_size_bytes: int = Field(default=1048576, gt=0)
+
+    @field_validator("workspace_root")
+    @classmethod
+    def validate_workspace_root(cls, value: str) -> str:
+        # The worker runs on Linux even when settings are checked from Windows.
+        path = PurePosixPath(value)
+        if (not path.is_absolute() or path.anchor != "/" or len(path.parts) < 2
+                or ".." in path.parts or "\\" in value or not value.isprintable()
+                or value != value.strip()):
+            raise ValueError("WORKSPACE_ROOT requires an absolute Linux directory below / without traversal")
+        return str(path)
+
+    @model_validator(mode="after")
+    def validate_storage_limits(self) -> "WorkerSettings":
+        if self.max_repository_size_mb > self.max_workspace_size_mb:
+            raise ValueError("MAX_REPOSITORY_SIZE_MB cannot exceed MAX_WORKSPACE_SIZE_MB")
+        return self
+
+
+class WatchdogSettings(WorkerSettings):
+    job_recovery_interval_seconds: int = Field(default=30, gt=0)
 
 
 def get_worker_settings() -> WorkerSettings:

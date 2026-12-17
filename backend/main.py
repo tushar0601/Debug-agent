@@ -27,17 +27,31 @@ async def lifespan(app: FastAPI):
     app.state.database_engine = engine
     app.state.session_factory = create_session_factory(engine)
     try:
-        scheduler = start_recovery(app.state.session_factory, settings)
+        scheduler = None
+        if not app.state.external_recovery and settings.job_execution_mode == "simulation":
+            scheduler = start_recovery(app.state.session_factory, settings)
         app.state.recovery_scheduler = scheduler
         try:
             yield
         finally:
-            scheduler.shutdown(wait=True)
+            if scheduler is not None:
+                scheduler.shutdown(wait=True)
     finally:
         engine.dispose()
 
 
-app = FastAPI(title="DebugAgent", lifespan=lifespan)
-app.add_middleware(RequestSecurity)
-app.add_exception_handler(RequestValidationError, request_validation_error_handler)
-app.include_router(api_router)
+def create_app(*, external_recovery: bool = False) -> FastAPI:
+    application = FastAPI(title="DebugAgent", lifespan=lifespan)
+    application.state.external_recovery = external_recovery
+    application.add_middleware(RequestSecurity)
+    application.add_exception_handler(RequestValidationError, request_validation_error_handler)
+    application.include_router(api_router)
+    return application
+
+
+def compose_app() -> FastAPI:
+    """Compose runs the independent watchdog, including during simulation."""
+    return create_app(external_recovery=True)
+
+
+app = create_app()

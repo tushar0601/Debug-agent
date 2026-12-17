@@ -32,10 +32,10 @@ def main() -> int:
     worker_id = str(uuid4())
     engine = create_database_engine(settings)
     try:
-        logger.info("Simulation worker %s started", worker_id)
+        logger.info("%s worker %s started", settings.job_execution_mode, worker_id)
         consume(create_session_factory(engine), worker_id, settings.worker_poll_interval_seconds, stop,
                 timeout_seconds=settings.job_timeout_seconds,
-                heartbeat_seconds=settings.worker_heartbeat_interval_seconds)
+                heartbeat_seconds=settings.worker_heartbeat_interval_seconds, settings=settings)
     finally:
         engine.dispose()
         logger.info("Worker stopped")

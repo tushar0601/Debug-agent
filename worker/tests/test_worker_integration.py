@@ -56,6 +56,44 @@ def queue():
         engine.dispose()
 
 
+def test_record_commit_is_owned_immutable_and_cancel_safe(queue):
+    factory, ids = queue
+    with factory.begin() as session:
+        jobs = JobRepository(session)
+        assert not jobs.record_commit(ids[0], "owner", "a" * 40)
+        assert jobs.claim_next("owner") == ids[0]
+        assert not jobs.record_commit(ids[0], "wrong", "a" * 40)
+        assert jobs.record_commit(ids[0], "owner", "b" * 40)
+        assert not jobs.record_commit(ids[0], "owner", "c" * 40)
+        assert jobs.claim_next("owner") == ids[1]
+        jobs.request_cancel(ids[1], owner_id=None)
+        assert not jobs.record_commit(ids[1], "owner", "a" * 40)
+        assert jobs.claim_next("owner") == ids[2]
+        jobs.finish(ids[2], "owner", summary=None, error="failed")
+        assert not jobs.record_commit(ids[2], "owner", "a" * 40)
+    with factory() as session:
+        assert session.get(DebugJob, ids[0]).commit_sha == "b" * 40
+
+
+def test_container_requires_owned_prepared_running_job(queue):
+    factory, ids = queue
+    with factory.begin() as session:
+        jobs = JobRepository(session)
+        for job_id in ids:
+            assert jobs.claim_next("worker") == job_id
+            assert not jobs.record_container(job_id, "worker", "a" * 64)
+            assert jobs.record_commit(job_id, "worker", "f" * 40)
+        assert not jobs.record_container(ids[0], "stale", "a" * 64)
+        assert jobs.record_container(ids[0], "worker", "b" * 64)
+        assert not jobs.record_container(ids[0], "worker", "c" * 64)
+        jobs.request_cancel(ids[1], owner_id=None)
+        assert not jobs.record_container(ids[1], "worker", "a" * 64)
+        jobs.finish(ids[2], "worker", summary=None, error="failed")
+        assert not jobs.record_container(ids[2], "worker", "a" * 64)
+    with factory() as session:
+        assert session.get(DebugJob, ids[0]).container_id == "b" * 64
+
+
 def test_overlapping_claims_skip_locks_and_guard_finalization(queue):
     factory, ids = queue
     with factory.begin() as first:
@@ -220,3 +258,40 @@ def test_recovery_skips_healthy_and_pending_and_rechecks_concurrent_heartbeat(qu
         assert pending.status == JobStatus.PENDING
         assert not repo.heartbeat(ids[1], "stale")
         assert repo.finish(ids[1], "stale", summary="late", error=None) is None
+
+
+def test_sandbox_fences_cancellation_timeout_and_failed_preparation(queue, monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from shared.config import WorkerSettings
+    from shared.enums import JobFailure
+    from worker.jobs import executor
+
+    factory, ids = queue
+    settings = WorkerSettings(database_url=get_test_database_settings().database_url,
+                              _env_file=None, job_execution_mode="sandbox",
+                              workspace_root="/jobs", allowed_repositories=[])
+    # An already queued job must be denied even if it bypassed API admission.
+    local = settings.model_copy(update={"workspace_root": str(tmp_path.resolve())})
+    assert run_once(factory, "sandbox", settings=local)
+    assert not list(tmp_path.iterdir())
+
+    @contextmanager
+    def interrupted(factory, settings, job_id, worker_id, deadline, **kwargs):
+        if job_id == ids[1]:
+            with factory.begin() as session:
+                assert JobRepository(session).request_cancel(job_id, owner_id=None)
+            assert deadline.interrupted.wait(10)
+        else:
+            deadline.end = 0
+        yield None
+
+    monkeypatch.setattr(executor, "prepare_repository", interrupted)
+    assert run_once(factory, "sandbox", settings=settings, heartbeat_seconds=1)
+    assert run_once(factory, "sandbox", settings=settings)
+    with factory() as session:
+        denied, cancelled, expired = [session.get(DebugJob, job_id) for job_id in ids]
+        assert denied.status == JobStatus.FAILED and denied.error_message == JobFailure.NOT_APPROVED.value
+        assert cancelled.status == JobStatus.CANCELLED and not cancelled.error_message
+        assert expired.status == JobStatus.TIMED_OUT
+        assert all(job.container_id is None and job.final_patch is None
+                   for job in (denied, cancelled, expired))

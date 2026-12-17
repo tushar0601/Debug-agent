@@ -1,0 +1,80 @@
+# Neon is external. Run one backend and one simulation worker per database.
+x-job-settings: &job-settings
+  DATABASE_URL: "${DATABASE_URL:?Set DATABASE_URL in the root .env}"
+  JOB_EXECUTION_MODE: "${JOB_EXECUTION_MODE:-simulation}"
+  ALLOWED_REPOSITORIES:
+  WORKER_HEARTBEAT_INTERVAL_SECONDS:
+  JOB_HEARTBEAT_STALE_SECONDS:
+
+services:
+  backend:
+    depends_on: [watchdog]
+    image: debugagent-backend:v1
+    command: ["python", "-m", "uvicorn", "backend.main:compose_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+      target: backend
+    environment:
+      <<: *job-settings
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in the root .env}"
+      JWT_ALGORITHM:
+      LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
+      LOGIN_RATE_LIMIT_WINDOW_SECONDS:
+      JWT_ACCESS_TOKEN_EXPIRE_MINUTES:
+      AUTH_COOKIE_NAME:
+      AUTH_COOKIE_SECURE:
+      AUTH_COOKIE_SAMESITE:
+      AUTH_COOKIE_PATH:
+      ALLOWED_ORIGINS:
+      JOB_RECOVERY_INTERVAL_SECONDS:
+      MAX_ISSUE_DESCRIPTION_LENGTH:
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  worker:
+    depends_on: [watchdog]
+    image: debugagent-worker:v1
+    build: &worker-build
+      context: .
+      dockerfile: worker/Dockerfile
+      target: worker
+    environment:
+      <<: *job-settings
+      WORKER_POLL_INTERVAL_SECONDS:
+      JOB_TIMEOUT_SECONDS:
+      SANDBOX_IMAGE:
+      WORKSPACE_ROOT: "${WORKSPACE_ROOT:-/tmp/debugagent}"
+      SANDBOX_MEMORY_LIMIT_MB:
+      SANDBOX_CPU_LIMIT:
+      SANDBOX_PIDS_LIMIT:
+      SANDBOX_TMPFS_LIMIT_MB:
+      MAX_REPOSITORY_SIZE_MB:
+      MAX_WORKSPACE_SIZE_MB:
+      REPOSITORY_CLONE_TIMEOUT_SECONDS:
+      SANDBOX_COMMAND_TIMEOUT_SECONDS:
+      MAX_COMMAND_OUTPUT_BYTES:
+      MAX_PATCH_SIZE_BYTES:
+    volumes: &trusted-mounts
+      # Daemon access is privileged even with a read-only socket mount.
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./workspaces
+        target: ${WORKSPACE_ROOT:-/tmp/debugagent}
+
+  watchdog:
+    image: debugagent-worker:v1
+    build: *worker-build
+    command: ["python", "-m", "worker.watchdog"]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: "${DATABASE_URL:?Set DATABASE_URL in the root .env}"
+      WORKER_HEARTBEAT_INTERVAL_SECONDS:
+      JOB_HEARTBEAT_STALE_SECONDS:
+      JOB_RECOVERY_INTERVAL_SECONDS:
+      WORKSPACE_ROOT: "${WORKSPACE_ROOT:-/tmp/debugagent}"
+    volumes: *trusted-mounts

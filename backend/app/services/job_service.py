@@ -5,7 +5,7 @@ from uuid import UUID
 
 from backend.app.schemas.jobs import CreateJob, JobDetail, JobSummary
 from backend.app.services.auth_service import AuthenticationError, account_is_available
-from shared.enums import JobStatus
+from shared.enums import JobFailure, JobStatus
 from shared.models import DebugJob
 from shared.repositories.job_repository import ActiveJobError, JobRepository
 from shared.repositories.user_repository import UserRepository
@@ -48,7 +48,9 @@ def job_detail(job: DebugJob) -> JobDetail:
         counts = {key: value for key, value in job.test_results.items()
                   if key in {"passed", "failed", "skipped", "errors"}
                   and type(value) is int and value >= 0}
-    errors = {JobStatus.FAILED: "Job execution failed", JobStatus.TIMED_OUT: "Job timed out"}
+    safe_error = (job.error_message if job.error_message in {item.value for item in JobFailure}
+                  else JobFailure.EXECUTION.value)
+    errors = {JobStatus.FAILED: safe_error, JobStatus.TIMED_OUT: "Job timed out"}
     return JobDetail(
         **JobSummary.model_validate(job).model_dump(),
         issue_description=job.issue_description, commit_sha=job.commit_sha,

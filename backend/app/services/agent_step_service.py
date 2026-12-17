@@ -4,6 +4,14 @@ from backend.app.schemas.agent_steps import StepResponse
 from shared.models import AgentStep
 
 PUBLIC_STAGES = {
+    "clone_repository": "Repository cloning",
+    "prepare_repository": "Repository preparation",
+    "create_sandbox": "Sandbox creation",
+    "run_tests": "Initial test run",
+    "demo_edit": "Predefined calculator edit",
+    "verify_tests": "Verification test run",
+    "generate_patch": "Patch verification",
+    "cleanup": "Resource cleanup",
     "simulate_preparation": "Simulated preparation",
     "simulate_investigation": "Simulated investigation",
     "simulate_verification": "Simulated verification",

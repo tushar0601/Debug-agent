@@ -35,6 +35,50 @@ class JobRepository:
         )
         return job_id
 
+    def record_commit(self, job_id: UUID, worker_id: str, sha: str) -> bool:
+        """Fence recovered/cancelled jobs and never replace a recorded baseline."""
+        statement = (update(DebugJob)
+                     .where(DebugJob.id == job_id, DebugJob.status == JobStatus.RUNNING,
+                            DebugJob.worker_id == worker_id, DebugJob.cancel_requested.is_(False),
+                            DebugJob.commit_sha.is_(None))
+                     .values(commit_sha=sha, updated_at=func.clock_timestamp())
+                     .returning(DebugJob.id))
+        return self.session.scalar(statement) is not None
+
+    def record_container(self, job_id: UUID, worker_id: str, container_id: str) -> bool:
+        """Record one sandbox after preparation, before starting it."""
+        statement = (update(DebugJob)
+                     .where(DebugJob.id == job_id, DebugJob.status == JobStatus.RUNNING,
+                            DebugJob.worker_id == worker_id, DebugJob.cancel_requested.is_(False),
+                            DebugJob.commit_sha.is_not(None), DebugJob.container_id.is_(None))
+                     .values(container_id=container_id, updated_at=func.clock_timestamp())
+                     .returning(DebugJob.id))
+        return self.session.scalar(statement) is not None
+
+    def record_patch(self, job_id: UUID, worker_id: str, commit_sha: str, patch: str) -> bool:
+        """Persist one verified patch for the original commit, before normal cleanup."""
+        if not patch.strip():
+            return False
+        statement = (update(DebugJob)
+                     .where(DebugJob.id == job_id, DebugJob.status == JobStatus.RUNNING,
+                            DebugJob.worker_id == worker_id, DebugJob.cancel_requested.is_(False),
+                            DebugJob.commit_sha == commit_sha, DebugJob.final_patch.is_(None))
+                     .values(final_patch=patch, updated_at=func.clock_timestamp())
+                     .returning(DebugJob.id))
+        return self.session.scalar(statement) is not None
+
+    def cancellation_state(self, job_id: UUID, worker_id: str) -> bool | None:
+        return self.session.scalar(select(DebugJob.cancel_requested).where(
+            DebugJob.id == job_id, DebugJob.status == JobStatus.RUNNING, DebugJob.worker_id == worker_id))
+
+    def record_tests(self, job_id: UUID, worker_id: str, results: dict) -> bool:
+        statement = (update(DebugJob)
+                     .where(DebugJob.id == job_id, DebugJob.status == JobStatus.RUNNING,
+                            DebugJob.worker_id == worker_id, DebugJob.cancel_requested.is_(False))
+                     .values(test_results=results, updated_at=func.clock_timestamp())
+                     .returning(DebugJob.id))
+        return self.session.scalar(statement) is not None
+
     def heartbeat(self, job_id: UUID, worker_id: str) -> bool:
         """Only the current owner of a running job can renew its heartbeat."""
         statement = (update(DebugJob)
@@ -54,6 +98,15 @@ class JobRepository:
                              updated_at=func.clock_timestamp(), error_message="Worker heartbeat expired")
                      .returning(DebugJob.id))
         return list(self.session.scalars(statement))
+
+    def terminal_resources(self, candidates: set[UUID]) -> dict[UUID, str | None]:
+        """Unknown IDs and nonterminal rows never authorize filesystem cleanup."""
+        query = select(DebugJob.id, DebugJob.container_id).where(
+            DebugJob.id.in_(candidates),
+            DebugJob.status.in_((JobStatus.COMPLETED, JobStatus.FAILED,
+                                 JobStatus.CANCELLED, JobStatus.TIMED_OUT)),
+        )
+        return dict(self.session.execute(query).tuples().all())
 
     def request_cancel(self, job_id: UUID, *, owner_id: UUID | None) -> DebugJob | None:
         """PostgreSQL rechecks the current state if a claim or finish holds the row."""
